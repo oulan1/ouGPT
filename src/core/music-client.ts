@@ -1,0 +1,125 @@
+import type { GeneratedMedia, TextModelVariant } from '../types';
+import type { MusicWorkerRequest, MusicWorkerResponse } from '../workers/music.worker';
+import {
+  buildFallbackComposition,
+  parseMusicCompositionJson,
+  renderCompositionToWav,
+} from './audio-synth';
+import { containsCyrillic } from './format';
+import type { LocalLLMEngine } from './llm-engine';
+import { buildMusicComposerPrompt, buildTranslationPrompt } from './prompts';
+import { cleanModelPlainText } from './thinking';
+import type { VramSwapManager } from './vram-manager';
+
+export async function generateMusicWithSynth(params: {
+  prompt: string;
+  activeVariant: TextModelVariant | null;
+  llm: LocalLLMEngine;
+  onStatus: (text: string) => void;
+}): Promise<{ media: GeneratedMedia; description: string }> {
+  let composition = buildFallbackComposition(params.prompt);
+  if (params.activeVariant && params.llm.isLoaded()) {
+    params.onStatus('ouGPT 1 сочиняет структуру мелодии…');
+    const raw = await params.llm.completeOnce({
+      variant: params.activeVariant,
+      prompt: buildMusicComposerPrompt(params.prompt),
+      maxTokens: 320,
+      temperature: 0.7,
+    });
+    if (raw) {
+      composition = parseMusicCompositionJson(raw, params.prompt);
+    }
+  }
+
+  params.onStatus('Синтез аудиодорожки (Web Audio API)…');
+  const rendered = await renderCompositionToWav(composition);
+
+  return {
+    media: {
+      kind: 'audio',
+      mimeType: 'audio/wav',
+      blob: rendered.blob,
+      filename: `ougpt-track-${Date.now()}.wav`,
+      prompt: params.prompt.trim(),
+      engineLabel: 'ouGPT 1',
+      durationSec: rendered.durationSec,
+      bpm: rendered.bpm,
+    },
+    description: `Инструментальный трек **${composition.title}** · ${composition.bpm} BPM · тональность ${composition.key} (${composition.scale}) · аккорды: ${composition.chords.join(' — ')}.`,
+  };
+}
+
+export async function generateMusicWithNeural(params: {
+  prompt: string;
+  durationSec?: number;
+  activeVariant: TextModelVariant | null;
+  llm: LocalLLMEngine;
+  vram: VramSwapManager;
+  onStatus: (text: string) => void;
+}): Promise<{ media: GeneratedMedia; description: string }> {
+  let effectivePrompt = params.prompt.trim();
+  let translatedPrompt: string | undefined;
+
+  if (containsCyrillic(effectivePrompt) && params.activeVariant && params.llm.isLoaded()) {
+    params.onStatus('Подготовка музыкального описания…');
+    const raw = await params.llm.completeOnce({
+      variant: params.activeVariant,
+      prompt: buildTranslationPrompt(effectivePrompt),
+      maxTokens: 100,
+      temperature: 0.2,
+    });
+    const cleaned = cleanModelPlainText(raw);
+    if (cleaned && cleaned.length >= 3) {
+      translatedPrompt = cleaned;
+      effectivePrompt = cleaned;
+    }
+  }
+
+  const result = await params.vram.runWithModule({
+    module: 'music',
+    onStatus: params.onStatus,
+    restoreLlmAfter: true,
+    task: (registerCleanup) =>
+      new Promise<{ wav: ArrayBuffer; durationSec: number }>((resolve, reject) => {
+        const worker = new Worker(new URL('../workers/music.worker.ts', import.meta.url), {
+          type: 'module',
+        });
+        registerCleanup(() => worker.terminate());
+
+        worker.onmessage = (ev: MessageEvent<MusicWorkerResponse>) => {
+          const msg = ev.data;
+          if (msg.type === 'progress') {
+            params.onStatus(`${msg.status} (${msg.progress}%)`);
+          } else if (msg.type === 'result') {
+            resolve({ wav: msg.wav, durationSec: msg.durationSec });
+          } else if (msg.type === 'error') {
+            reject(new Error(msg.message));
+          }
+        };
+        worker.onerror = (err) => {
+          reject(new Error(err.message || 'Сбой рабочего потока ouGPT Music 1'));
+        };
+
+        const req: MusicWorkerRequest = {
+          type: 'generate',
+          prompt: effectivePrompt,
+          durationSec: params.durationSec ?? 10,
+        };
+        worker.postMessage(req);
+      }),
+  });
+
+  return {
+    media: {
+      kind: 'audio',
+      mimeType: 'audio/wav',
+      blob: new Blob([result.wav], { type: 'audio/wav' }),
+      filename: `ougpt-music-${Date.now()}.wav`,
+      prompt: params.prompt.trim(),
+      translatedPrompt,
+      engineLabel: 'ouGPT Music 1',
+      durationSec: result.durationSec,
+    },
+    description: `Сгенерирована инструментальная композиция через **ouGPT Music 1** (${Math.round(result.durationSec)} с).`,
+  };
+}

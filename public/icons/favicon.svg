@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="25%" r="80%">
+      <stop offset="0%" stop-color="#1e1136"/>
+      <stop offset="55%" stop-color="#0d0817"/>
+      <stop offset="100%" stop-color="#07060b"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="18" y1="18" x2="110" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e9d5ff"/>
+      <stop offset="35%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#6d28d9"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <rect width="128" height="128" rx="30" fill="url(#bg)"/>
+  <rect x="2" y="2" width="124" height="124" rx="28" stroke="url(#accent)" stroke-opacity="0.35" stroke-width="2"/>
+  <g filter="url(#glow)">
+    <path d="M64 22C66.5 46 82 61.5 106 64C82 66.5 66.5 82 64 106C61.5 82 46 66.5 22 64C46 61.5 61.5 46 64 22Z" fill="url(#accent)"/>
+    <circle cx="64" cy="64" r="10" fill="#07060b"/>
+    <circle cx="64" cy="64" r="4.5" fill="#f3e8ff"/>
+  </g>
+</svg>
