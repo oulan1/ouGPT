@@ -9,32 +9,34 @@ const OPEN_TAG = '<think>';
 const CLOSE_TAG = '</think>';
 
 interface FenceToken {
-  end: number;
+  fenceChar: '`' | '~';
   fenceLen: number;
+  end: number;
 }
 
 /**
- * Matches a CommonMark §4.5 backtick fenced code block opener (0-3 spaces + 3+ backticks)
- * at line start, or a same-line matching backtick span such as ```<think>```.
+ * Matches a CommonMark §4.5 fenced code block opener (0-3 spaces + 3+ backticks or tildes)
+ * at the start of an output line. Backtick info strings may not contain backticks.
  */
-function matchOpeningBacktickFence(raw: string, pos: number): FenceToken | null {
+function matchOpeningFence(raw: string, pos: number): FenceToken | null {
   let i = pos;
   let spaces = 0;
   while (i < raw.length && raw[i] === ' ' && spaces < 3) {
     i++;
     spaces++;
   }
-  if (raw[i] !== '`') return null;
+  const ch = raw[i];
+  if (ch !== '`' && ch !== '~') return null;
 
-  let ticks = 0;
-  while (i + ticks < raw.length && raw[i + ticks] === '`') {
-    ticks++;
+  let len = 0;
+  while (i + len < raw.length && raw[i + len] === ch) {
+    len++;
   }
-  if (ticks < 3) return null;
+  if (len < 3) return null;
 
-  const afterTicks = i + ticks;
+  const afterFence = i + len;
   let lineEnd = raw.length;
-  for (let j = afterTicks; j < raw.length; j++) {
+  for (let j = afterFence; j < raw.length; j++) {
     if (raw[j] === '\n' || raw[j] === '\r') {
       lineEnd = j;
       break;
@@ -42,43 +44,35 @@ function matchOpeningBacktickFence(raw: string, pos: number): FenceToken | null 
   }
 
   // Per CommonMark §4.5, a backtick fence info string cannot contain backticks.
-  const info = raw.slice(afterTicks, lineEnd);
-  if (info.includes('`')) {
-    const closing = '`'.repeat(ticks);
-    let searchFrom = afterTicks;
-    while (searchFrom < lineEnd) {
-      const idx = raw.indexOf(closing, searchFrom);
-      if (idx === -1 || idx >= lineEnd) break;
-      const beforeOk = raw[idx - 1] !== '`';
-      const afterOk = idx + ticks >= lineEnd || raw[idx + ticks] !== '`';
-      if (beforeOk && afterOk) {
-        return { end: idx + ticks, fenceLen: 0 };
-      }
-      searchFrom = idx + ticks;
-    }
+  if (ch === '`' && raw.slice(afterFence, lineEnd).includes('`')) {
     return null;
   }
 
   let end = lineEnd;
   if (end < raw.length && raw[end] === '\r') end++;
   if (end < raw.length && raw[end] === '\n') end++;
-  return { end, fenceLen: ticks };
+  return { fenceChar: ch, fenceLen: len, end };
 }
 
-function matchClosingBacktickFence(raw: string, pos: number, fenceLen: number): number {
+function matchClosingFence(
+  raw: string,
+  pos: number,
+  fenceChar: '`' | '~',
+  fenceLen: number,
+): number {
   let i = pos;
   let spaces = 0;
   while (i < raw.length && raw[i] === ' ' && spaces < 3) {
     i++;
     spaces++;
   }
-  let ticks = 0;
-  while (i + ticks < raw.length && raw[i + ticks] === '`') {
-    ticks++;
+  let len = 0;
+  while (i + len < raw.length && raw[i + len] === fenceChar) {
+    len++;
   }
-  if (ticks < fenceLen) return -1;
+  if (len < fenceLen) return -1;
 
-  let j = i + ticks;
+  let j = i + len;
   while (j < raw.length && (raw[j] === ' ' || raw[j] === '\t')) {
     j++;
   }
@@ -88,6 +82,13 @@ function matchClosingBacktickFence(raw: string, pos: number, fenceLen: number): 
   if (j < raw.length && raw[j] === '\r') j++;
   if (j < raw.length && raw[j] === '\n') j++;
   return j;
+}
+
+function findLineEnd(raw: string, from: number): number {
+  for (let i = from; i < raw.length; i++) {
+    if (raw[i] === '\n' || raw[i] === '\r') return i;
+  }
+  return raw.length;
 }
 
 function findNextLineStart(raw: string, from: number): number {
@@ -100,6 +101,31 @@ function findNextLineStart(raw: string, from: number): number {
   return raw.length;
 }
 
+/**
+ * Finds a matching inline backtick code span closer of exact `runLen` on the same line.
+ */
+function findExactBacktickCloser(
+  raw: string,
+  searchFrom: number,
+  lineEnd: number,
+  runLen: number,
+): number {
+  let i = searchFrom;
+  while (i < lineEnd) {
+    if (raw[i] === '`') {
+      let len = 0;
+      while (i + len < lineEnd && raw[i + len] === '`') {
+        len++;
+      }
+      if (len === runLen) return i;
+      i += len;
+    } else {
+      i++;
+    }
+  }
+  return -1;
+}
+
 function scanThink(raw: string, holdPartialTags: boolean): ParsedThinkStream {
   if (!raw) {
     return { thinking: '', content: '', isThinking: false, hasThinkBlock: false };
@@ -107,6 +133,7 @@ function scanThink(raw: string, holdPartialTags: boolean): ParsedThinkStream {
 
   let cursor = 0;
   let inThink = false;
+  let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
   let atLineStart = true;
   let thinking = '';
@@ -126,16 +153,21 @@ function scanThink(raw: string, holdPartialTags: boolean): ParsedThinkStream {
       thinking += raw.slice(cursor, closeIdx);
       cursor = closeIdx + CLOSE_TAG.length;
       inThink = false;
-      atLineStart = cursor > 0 && (raw[cursor - 1] === '\n' || raw[cursor - 1] === '\r');
+      atLineStart =
+        content.length === 0 ||
+        content.endsWith('\n') ||
+        content.endsWith('\r') ||
+        (cursor > 0 && (raw[cursor - 1] === '\n' || raw[cursor - 1] === '\r'));
       continue;
     }
 
-    if (fenceLen > 0) {
+    if (fenceChar !== null) {
       if (atLineStart) {
-        const closeEnd = matchClosingBacktickFence(raw, cursor, fenceLen);
+        const closeEnd = matchClosingFence(raw, cursor, fenceChar, fenceLen);
         if (closeEnd !== -1) {
           content += raw.slice(cursor, closeEnd);
           cursor = closeEnd;
+          fenceChar = null;
           fenceLen = 0;
           atLineStart = cursor > 0 && (raw[cursor - 1] === '\n' || raw[cursor - 1] === '\r');
           continue;
@@ -149,21 +181,54 @@ function scanThink(raw: string, holdPartialTags: boolean): ParsedThinkStream {
     }
 
     if (atLineStart) {
-      const fence = matchOpeningBacktickFence(raw, cursor);
+      const fence = matchOpeningFence(raw, cursor);
       if (fence) {
         content += raw.slice(cursor, fence.end);
         cursor = fence.end;
+        fenceChar = fence.fenceChar;
         fenceLen = fence.fenceLen;
-        atLineStart =
-          fence.fenceLen > 0 || (cursor > 0 && (raw[cursor - 1] === '\n' || raw[cursor - 1] === '\r'));
+        atLineStart = true;
         continue;
       }
     }
 
-    const nextLine = findNextLineStart(raw, cursor);
+    const lineEnd = findLineEnd(raw, cursor);
+    const nextLine = findNextLineStart(raw, lineEnd);
     const openIdx = lower.indexOf(OPEN_TAG, cursor);
+    const tickIdx = raw.indexOf('`', cursor);
+    const hasOpenOnLine = openIdx !== -1 && openIdx < lineEnd;
+    const hasTickOnLine = tickIdx !== -1 && tickIdx < lineEnd;
 
-    if (openIdx !== -1 && openIdx < nextLine) {
+    if (hasTickOnLine && (!hasOpenOnLine || tickIdx < openIdx)) {
+      content += raw.slice(cursor, tickIdx);
+      let runLen = 0;
+      while (tickIdx + runLen < lineEnd && raw[tickIdx + runLen] === '`') {
+        runLen++;
+      }
+      const closer = findExactBacktickCloser(raw, tickIdx + runLen, lineEnd, runLen);
+      if (closer !== -1) {
+        content += raw.slice(tickIdx, closer + runLen);
+        cursor = closer + runLen;
+        atLineStart = false;
+        continue;
+      }
+      // Avoid flashing open a think box mid-stream while typing e.g. ```<think>` or ```<think>``.
+      if (
+        holdPartialTags &&
+        lineEnd === raw.length &&
+        runLen >= 3 &&
+        /`+$/.test(raw.slice(tickIdx + runLen, lineEnd))
+      ) {
+        content += raw.slice(tickIdx);
+        break;
+      }
+      content += raw.slice(tickIdx, tickIdx + runLen);
+      cursor = tickIdx + runLen;
+      atLineStart = false;
+      continue;
+    }
+
+    if (hasOpenOnLine) {
       content += raw.slice(cursor, openIdx);
       cursor = openIdx + OPEN_TAG.length;
       inThink = true;

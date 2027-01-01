@@ -47,17 +47,20 @@ export class LocalLLMEngine {
     return this.busy;
   }
 
-  async waitUntilIdle(timeoutMs = 4000): Promise<void> {
-    if (!this.busy) return;
+  async waitUntilIdle(timeoutMs = 4000, signal?: AbortSignal): Promise<void> {
+    if (!this.busy || signal?.aborted) return;
     await new Promise<void>((resolve) => {
+      let settled = false;
       const done = () => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        resolve();
-      };
-      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', done);
         this.pendingIdleResolvers = this.pendingIdleResolvers.filter((r) => r !== done);
         resolve();
-      }, timeoutMs);
+      };
+      const timer = setTimeout(done, timeoutMs);
+      signal?.addEventListener('abort', done, { once: true });
       this.pendingIdleResolvers.push(done);
     });
   }

@@ -436,6 +436,17 @@ export class AppShell {
     }
   }
 
+  private async waitForBackgroundIdle(signal: AbortSignal): Promise<void> {
+    if (!this.llm.isBusy()) return;
+    await this.llm.waitUntilIdle(3500, signal);
+    if (signal.aborted) return;
+    if (this.llm.isBusy()) {
+      // Only background autoTitleChat can run while isGenerating is false.
+      this.llm.interrupt();
+      await this.llm.waitUntilIdle(1000, signal);
+    }
+  }
+
   private stopGeneration(): void {
     this.abortController?.abort();
     this.llm.interrupt();
@@ -470,6 +481,8 @@ export class AppShell {
           showToast('Для анализа изображений нужен WebGPU.', 'warning');
         } else {
           try {
+            await this.waitForBackgroundIdle(signal);
+            if (signal.aborted) return;
             this.store.update({
               moduleBusyText:
                 imageAtts.length > 1
@@ -636,9 +649,7 @@ export class AppShell {
       let lastAccumulated = '';
 
       // Avoid collision with a background autoTitleChat completeOnce() call.
-      if (this.llm.isBusy()) {
-        await this.llm.waitUntilIdle(3500);
-      }
+      await this.waitForBackgroundIdle(signal);
       if (signal.aborted) return;
 
       try {
@@ -832,7 +843,7 @@ export class AppShell {
 
     try {
       // Avoid collision with a background autoTitleChat completeOnce() call.
-      await this.llm.waitUntilIdle(3500);
+      await this.waitForBackgroundIdle(signal);
       if (signal.aborted) {
         throw new DOMException('Генерация изображения остановлена.', 'AbortError');
       }
@@ -982,7 +993,7 @@ export class AppShell {
 
     try {
       // Avoid collision with a background autoTitleChat completeOnce() call.
-      await this.llm.waitUntilIdle(3500);
+      await this.waitForBackgroundIdle(signal);
       if (signal.aborted) {
         throw new DOMException('Генерация музыки остановлена.', 'AbortError');
       }

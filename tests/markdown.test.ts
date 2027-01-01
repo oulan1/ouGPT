@@ -32,18 +32,30 @@ describe('markdown + DOMPurify sanitization', () => {
     const spoofed = [
       '<button type="button" data-code-action="preview" data-lang="html" data-code="alert(1)">Fake</button>',
       'Inline <button data-code-action="copy" data-filename="evil.js" data-code="spoof">x</button> text',
+      '**Bold <button data-code-action="preview">b</button>**',
+      '> Quote <button data-code-action="download">q</button>',
+      '- Item <button data-code-action="preview">l</button>',
+      '# Heading <button data-code-action="preview">h</button>',
+      '[<button data-code-action="copy">link</button>](https://oulan1.github.io/ouGPT/)',
+      '<!-- <button data-code-action="preview">comment</button> -->',
       '<svg onload="alert(1)"><circle cx="10" cy="10" r="5" /></svg>',
       '<div class="code-card" data-lang="html">fake</div>',
       '| Col |\n|---|\n| <button data-code-action="download" data-code="bad">dl</button> |',
+      '![bad](javascript:alert(1))',
+      '<https://oulan1.github.io/ouGPT/>',
     ].join('\n\n');
 
-    const clean = renderMarkdownSafe(spoofed, { allowDesktopPreview: true });
+    const clean = renderMarkdownSafe(spoofed, { allowDesktopPreview: false });
     const container = document.createElement('div');
     container.innerHTML = clean;
 
-    expect(container.querySelector('[data-code-action], button, svg, .code-card, [data-filename], [data-lang], [data-code]')).toBeNull();
+    expect(
+      container.querySelector('[data-code-action], button, svg, .code-card, [data-filename], [data-lang], [data-code]'),
+    ).toBeNull();
     expect(clean).toContain('&lt;button');
     expect(clean).toContain('&lt;svg');
+    expect(clean).not.toContain('javascript:');
+    expect(container.querySelector('a[href="https://oulan1.github.io/ouGPT/"]')).not.toBeNull();
   });
 
   it('renders code cards with Copy, Download, and desktop-only Preview buttons', () => {

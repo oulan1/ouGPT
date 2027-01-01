@@ -112,4 +112,81 @@ describe('thinking stream parser & stripper', () => {
     expect(stripThinkingBlocks('Ответ <thi')).toBe('Ответ <thi');
     expect(stripThinkingBlocks('a < b')).toBe('a < b');
   });
+
+  it('ignores <think> inside inline code spans, tilde fences, and fences right after </think>', () => {
+    const inlineSpan = 'Используйте `<think>` и `</think>` для рассуждений.';
+    expect(parseThinkStream(inlineSpan)).toEqual({
+      thinking: '',
+      content: inlineSpan,
+      isThinking: false,
+      hasThinkBlock: false,
+    });
+    expect(stripThinkingBlocks(inlineSpan)).toBe(inlineSpan);
+
+    const midLineTriple = 'Пример: ```<think>``` конец';
+    expect(parseThinkStream(midLineTriple)).toEqual({
+      thinking: '',
+      content: midLineTriple,
+      isThinking: false,
+      hasThinkBlock: false,
+    });
+    expect(stripThinkingBlocks(midLineTriple)).toBe(midLineTriple);
+
+    const tildeFence = '~~~xml\n<think>\nвнутри\n</think>\n~~~\nГотово.';
+    expect(parseThinkStream(tildeFence)).toEqual({
+      thinking: '',
+      content: tildeFence,
+      isThinking: false,
+      hasThinkBlock: false,
+    });
+    expect(stripThinkingBlocks(tildeFence)).toBe(tildeFence);
+
+    const nestedTildeInFourTicks = '~~~~md\n~~~\n<think>x</think>\n~~~\n~~~~\n<think>real</think>OK';
+    expect(stripThinkingBlocks(nestedTildeInFourTicks)).toBe(
+      '~~~~md\n~~~\n<think>x</think>\n~~~\n~~~~\nOK',
+    );
+
+    const backtickInsideTilde = '~~~md\n<think>x</think>\n```\n<think>y</think>\n~~~\n<think>real</think>OK';
+    expect(stripThinkingBlocks(backtickInsideTilde)).toBe(
+      '~~~md\n<think>x</think>\n```\n<think>y</think>\n~~~\nOK',
+    );
+
+    const immediatelyAfterClose = '<think>План</think>```xml\n<think>пример</think>\n```';
+    expect(parseThinkStream(immediatelyAfterClose)).toEqual({
+      thinking: 'План',
+      content: '```xml\n<think>пример</think>\n```',
+      isThinking: false,
+      hasThinkBlock: true,
+    });
+    expect(stripThinkingBlocks(immediatelyAfterClose)).toBe('```xml\n<think>пример</think>\n```');
+
+    expect(parseThinkStream('```<think>`')).toEqual({
+      thinking: '',
+      content: '```<think>`',
+      isThinking: false,
+      hasThinkBlock: false,
+    });
+    expect(parseThinkStream('```<think>``')).toEqual({
+      thinking: '',
+      content: '```<think>``',
+      isThinking: false,
+      hasThinkBlock: false,
+    });
+
+    const inlineAndReal = 'Тег `<think>` описан, <think>секрет</think>Ответ.';
+    expect(parseThinkStream(inlineAndReal)).toEqual({
+      thinking: 'секрет',
+      content: 'Тег `<think>` описан, Ответ.',
+      isThinking: false,
+      hasThinkBlock: true,
+    });
+
+    const strayBacktickAndReal = 'don`t <think>мысль</think>Ответ.';
+    expect(parseThinkStream(strayBacktickAndReal)).toEqual({
+      thinking: 'мысль',
+      content: 'don`t Ответ.',
+      isThinking: false,
+      hasThinkBlock: true,
+    });
+  });
 });
