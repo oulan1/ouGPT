@@ -33,6 +33,8 @@ export class LocalLLMEngine {
   private busy = false;
   private appConfig: AppConfig = buildWebLLMAppConfig();
 
+  private pendingIdleResolvers: Array<() => void> = [];
+
   getLoadedVariantId(): string | null {
     return this.loadedVariantId;
   }
@@ -43,6 +45,29 @@ export class LocalLLMEngine {
 
   isBusy(): boolean {
     return this.busy;
+  }
+
+  async waitUntilIdle(timeoutMs = 4000): Promise<void> {
+    if (!this.busy) return;
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        this.pendingIdleResolvers = this.pendingIdleResolvers.filter((r) => r !== done);
+        resolve();
+      }, timeoutMs);
+      this.pendingIdleResolvers.push(done);
+    });
+  }
+
+  private setBusy(value: boolean): void {
+    this.busy = value;
+    if (!value && this.pendingIdleResolvers.length > 0) {
+      const resolvers = this.pendingIdleResolvers.splice(0);
+      for (const r of resolvers) r();
+    }
   }
 
   async load(
@@ -104,7 +129,7 @@ export class LocalLLMEngine {
       throw new Error('Модель уже выполняет генерацию.');
     }
 
-    this.busy = true;
+    this.setBusy(true);
     const abortHandler = () => this.interrupt();
     params.signal?.addEventListener('abort', abortHandler, { once: true });
 
@@ -146,7 +171,7 @@ export class LocalLLMEngine {
       return accumulated;
     } finally {
       params.signal?.removeEventListener('abort', abortHandler);
-      this.busy = false;
+      this.setBusy(false);
     }
   }
 
@@ -159,7 +184,7 @@ export class LocalLLMEngine {
     if (!this.engine || this.loadedVariantId !== params.variant.id || this.busy) {
       return '';
     }
-    this.busy = true;
+    this.setBusy(true);
     try {
       const req: {
         messages: LLMMessage[];
@@ -181,7 +206,7 @@ export class LocalLLMEngine {
     } catch {
       return '';
     } finally {
-      this.busy = false;
+      this.setBusy(false);
     }
   }
 }

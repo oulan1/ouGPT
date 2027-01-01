@@ -20,15 +20,21 @@ export function openSettingsModal(params: {
   const { store } = params;
   const st = store.get();
 
+  let pendingAvatarBlob: Blob | null | undefined = undefined;
+  let pendingAvatarMime: string | null | undefined = undefined;
+  let pendingPreviewUrl: string | null = null;
+
   const handle = openModal({
     title: 'Настройки',
     subtitle: 'Профиль, подписка, инструкции и локальное хранилище',
     size: 'lg',
+    onClose: () => {
+      if (pendingPreviewUrl) {
+        URL.revokeObjectURL(pendingPreviewUrl);
+        pendingPreviewUrl = null;
+      }
+    },
   });
-
-  let pendingAvatarBlob: Blob | null | undefined = undefined;
-  let pendingAvatarMime: string | null | undefined = undefined;
-  let pendingPreviewUrl: string | null = null;
 
   const isInfinity = st.subscription.plan === 'infinity';
 

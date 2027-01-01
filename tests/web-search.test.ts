@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { formatSearchContextForPrompt, performWebSearch } from '../src/core/web-search';
+import {
+  extractCityForWeather,
+  formatSearchContextForPrompt,
+  performWebSearch,
+} from '../src/core/web-search';
 
 function mockResponse(data: unknown, ok = true): Response {
   return {
@@ -58,5 +62,13 @@ describe('web-search fallback rules', () => {
     });
     const results = await performWebSearch('что-то', fetcher);
     expect(results).toEqual([]);
+  });
+
+  it('extracts city names without corrupting Cyrillic "в"/"во" or Latin "in" substrings', () => {
+    expect(extractCityForWeather('погода в Москве')).toBe('Москве');
+    expect(extractCityForWeather('какая сейчас погода в Новосибирске?')).toBe('Новосибирске');
+    expect(extractCityForWeather('погода в Киеве')).toBe('Киеве');
+    expect(extractCityForWeather('weather in Berlin today')).toBe('Berlin');
+    expect(extractCityForWeather('forecast in Vienna')).toBe('Vienna');
   });
 });

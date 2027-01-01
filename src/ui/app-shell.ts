@@ -1,6 +1,6 @@
 import { REASONING_META, resolveVariantForProfile, TEXT_VARIANTS } from '../config/models';
 import { isTextVariantCached } from '../core/cache-manager';
-import { buildSlidingContext } from '../core/context';
+import { buildSlidingContext, estimateTokens, fitExtraContextToBudget, truncateToTokenBudget } from '../core/context';
 import { formatAttachmentsForPrompt, processUploadedFile } from '../core/files';
 import { createId, formatBytes } from '../core/format';
 import { generateImageWithOuImage } from '../core/image-client';
@@ -16,7 +16,7 @@ import {
   saveSettings,
 } from '../core/storage';
 import { cleanModelPlainText, parseThinkStream } from '../core/thinking';
-import { describeImageWithVision } from '../core/vision-client';
+import { describeImagesWithVision } from '../core/vision-client';
 import { VramSwapManager } from '../core/vram-manager';
 import { formatSearchContextForPrompt, performWebSearch } from '../core/web-search';
 import type {
@@ -437,6 +437,7 @@ export class AppShell {
   private stopGeneration(): void {
     this.abortController?.abort();
     this.llm.interrupt();
+    this.vram.terminateAllModules();
   }
 
   private async handleSend(rawText: string, attachments: Attachment[]): Promise<void> {
@@ -446,208 +447,286 @@ export class AppShell {
     const userText = rawText.trim() || (attachments.length > 0 ? 'Проанализируй прикреплённые файлы.' : '');
     if (!userText) return;
 
-    const variant = await this.ensureModelLoaded();
-    if (!variant) return;
+    // Lock UI immediately before async model load / Vision swap / web search to prevent double-sends.
+    this.abortController = new AbortController();
+    const signal = this.abortController.signal;
+    this.store.update({ isGenerating: true, generatingStatus: 'Подготовка…' });
 
-    const chat = await this.ensureActiveChat(userText);
-    const prevMessages = [...this.store.get().messages];
-    const isFirstExchange = prevMessages.length === 0;
+    try {
+      const variant = await this.ensureModelLoaded();
+      if (!variant || signal.aborted) return;
 
-    // 1. If images are attached, run ouGPT Vision 1 first (with VRAM swap).
-    const processedAtts = [...attachments];
-    const imageAtts = processedAtts.filter((a) => a.kind === 'image' && a.imageBlob);
-    if (imageAtts.length > 0) {
-      if (!st.online && !st.hardware.hasWebGPU) {
-        showToast('Для анализа изображений нужен WebGPU.', 'warning');
-      } else {
-        try {
-          for (const img of imageAtts) {
-            this.store.update({ moduleBusyText: `ouGPT Vision 1 анализирует «${img.name}»…` });
-            img.visionDescription = await describeImageWithVision({
-              blob: img.imageBlob!,
+      const chat = await this.ensureActiveChat(userText);
+      const prevMessages = [...this.store.get().messages];
+      const isFirstExchange = prevMessages.length === 0;
+
+      // 1. If images are attached, run ouGPT Vision 1 in a single batched VRAM swap.
+      const processedAtts = [...attachments];
+      const imageAtts = processedAtts.filter((a) => a.kind === 'image' && a.imageBlob);
+      if (imageAtts.length > 0) {
+        if (!st.hardware.hasWebGPU) {
+          showToast('Для анализа изображений нужен WebGPU.', 'warning');
+        } else {
+          try {
+            this.store.update({
+              moduleBusyText:
+                imageAtts.length > 1
+                  ? `ouGPT Vision 1 анализирует ${imageAtts.length} изображений…`
+                  : `ouGPT Vision 1 анализирует «${imageAtts[0].name}»…`,
+            });
+            const descriptions = await describeImagesWithVision({
+              items: imageAtts.map((img) => ({ id: img.id, blob: img.imageBlob! })),
               question: userText,
               deviceKind: st.hardware.deviceKind,
               vram: this.vram,
+              signal,
               onStatus: (text) => this.store.update({ moduleBusyText: text }),
             });
+            for (const img of imageAtts) {
+              if (descriptions[img.id]) {
+                img.visionDescription = descriptions[img.id];
+              }
+            }
+          } catch (err) {
+            if (!signal.aborted && !(err instanceof DOMException && err.name === 'AbortError')) {
+              showToast(`ouGPT Vision 1: ${err instanceof Error ? err.message : String(err)}`, 'error', 4800);
+            }
+          } finally {
+            this.store.update({ moduleBusyText: null });
           }
-        } catch (err) {
-          showToast(`ouGPT Vision 1: ${err instanceof Error ? err.message : String(err)}`, 'error', 4800);
+        }
+      }
+      if (signal.aborted) return;
+
+      // Re-ensure LLM is loaded after Vision VRAM swap
+      if (!this.llm.isLoaded() || this.llm.getLoadedVariantId() !== variant.id) {
+        const reloaded = await this.ensureModelLoaded();
+        if (!reloaded || signal.aborted) return;
+      }
+
+      // 2. Save user message
+      const userMsg: ChatMessage = {
+        id: createId('msg'),
+        chatId: chat.id,
+        role: 'user',
+        content: userText,
+        createdAt: Date.now(),
+        attachments: processedAtts.map((a) => ({
+          id: a.id,
+          name: a.name,
+          mimeType: a.mimeType,
+          size: a.size,
+          kind: a.kind,
+          extractedText: a.extractedText,
+          visionDescription: a.visionDescription,
+          imageBlob: a.imageBlob,
+        })),
+      };
+      await saveMessage(userMsg);
+
+      // 3. Optional Web Search context
+      let sources: ChatMessage['sources'] = undefined;
+      let extraContext = formatAttachmentsForPrompt(processedAtts);
+
+      const searchActive = this.store.get().settings.webSearchEnabled && this.store.get().online;
+      if (searchActive && !signal.aborted) {
+        this.store.update({ moduleBusyText: 'Поиск актуальной информации…' });
+        try {
+          const found = await performWebSearch(userText);
+          if (found.length > 0) {
+            sources = found;
+            const searchBlock = formatSearchContextForPrompt(found);
+            extraContext = extraContext ? `${extraContext}\n\n${searchBlock}` : searchBlock;
+          }
         } finally {
           this.store.update({ moduleBusyText: null });
         }
       }
-    }
+      if (signal.aborted) return;
 
-    // Re-ensure LLM is loaded after Vision VRAM swap
-    if (!this.llm.isLoaded() || this.llm.getLoadedVariantId() !== variant.id) {
-      const reloaded = await this.ensureModelLoaded();
-      if (!reloaded) return;
-    }
+      // 4. Create assistant placeholder message and start streaming
+      const reasoningLevel = this.store.get().settings.reasoningLevel;
+      const assistantMsg: ChatMessage = {
+        id: createId('msg'),
+        chatId: chat.id,
+        role: 'assistant',
+        content: '',
+        thinking: '',
+        reasoningLevel,
+        createdAt: Date.now() + 1,
+        modelName: variant.displayName,
+        sources,
+      };
 
-    // 2. Save user message
-    const userMsg: ChatMessage = {
-      id: createId('msg'),
-      chatId: chat.id,
-      role: 'user',
-      content: userText,
-      createdAt: Date.now(),
-      attachments: processedAtts.map((a) => ({
-        id: a.id,
-        name: a.name,
-        mimeType: a.mimeType,
-        size: a.size,
-        kind: a.kind,
-        extractedText: a.extractedText,
-        visionDescription: a.visionDescription,
-        imageBlob: a.imageBlob,
-      })),
-    };
-    await saveMessage(userMsg);
+      const activeList = [...prevMessages, userMsg, assistantMsg];
+      if (this.store.get().activeChatId === chat.id) {
+        this.store.update({
+          messages: activeList,
+          generatingStatus: 'Генерация…',
+        });
+      }
 
-    // 3. Optional Web Search context
-    let sources: ChatMessage['sources'] = undefined;
-    let extraContext = formatAttachmentsForPrompt(processedAtts);
+      // Compute prompt budget strictly within the active variant's context window (never overflow WebLLM).
+      const reasonMeta = REASONING_META[reasoningLevel];
+      const desiredMaxTokens =
+        this.store.get().hardware.deviceKind === 'mobile'
+          ? reasonMeta.maxTokensMobile
+          : reasonMeta.maxTokensDesktop;
+      const minOutputReserve = Math.min(768, Math.floor(variant.contextWindowSize * 0.25));
+      const variantPromptCap = Math.max(512, variant.contextWindowSize - minOutputReserve);
+      const effectivePromptBudget = Math.min(this.store.get().hardware.contextBudgetTokens, variantPromptCap);
 
-    const searchActive = this.store.get().settings.webSearchEnabled && this.store.get().online;
-    if (searchActive) {
-      this.store.update({ moduleBusyText: 'Поиск актуальной информации…' });
+      const baseSystemPrompt = buildSystemPrompt(
+        reasoningLevel,
+        this.store.get().settings.customInstructions,
+      );
+      const fittedExtraContext = fitExtraContextToBudget({
+        baseSystemPrompt,
+        extraContext,
+        latestUserContent: userMsg.content,
+        budgetTokens: effectivePromptBudget,
+      });
+      const systemPrompt = buildSystemPrompt(
+        reasoningLevel,
+        this.store.get().settings.customInstructions,
+        fittedExtraContext || undefined,
+      );
+
+      // Carry concise prior-turn attachment context so follow-up questions still know about uploaded files.
+      const historyForModel = [...prevMessages, userMsg].map((m, idx, arr) => {
+        const isLast = idx === arr.length - 1;
+        if (m.role !== 'user' || isLast || !m.attachments?.length) {
+          return { role: m.role, content: m.content };
+        }
+        const attNotes = m.attachments
+          .map((att) => {
+            if (att.kind === 'text' && att.extractedText) {
+              return `[Файл «${att.name}»: ${truncateToTokenBudget(att.extractedText, 320, '…')}]`;
+            }
+            if (att.kind === 'image' && att.visionDescription) {
+              return `[Изображение «${att.name}»: ${truncateToTokenBudget(att.visionDescription, 220, '…')}]`;
+            }
+            return '';
+          })
+          .filter(Boolean)
+          .join('\n');
+        return {
+          role: m.role,
+          content: attNotes ? `${m.content}\n\n${attNotes}` : m.content,
+        };
+      });
+
+      const contextMessages = buildSlidingContext(
+        systemPrompt,
+        historyForModel,
+        effectivePromptBudget,
+      );
+      const estPromptTokens = contextMessages.reduce((acc, m) => acc + estimateTokens(m.content) + 6, 0);
+      const safeMaxTokens = Math.min(
+        desiredMaxTokens,
+        Math.max(256, variant.contextWindowSize - estPromptTokens - 32),
+      );
+
+      const enableThinking = reasoningLevel !== 'off';
+      const suppressEmptyThink = true;
+      const thinkStartAt = Date.now();
+      let thinkEndAt: number | null = null;
+      let lastAccumulated = '';
+
+      // Avoid collision with a background autoTitleChat completeOnce() call.
+      if (this.llm.isBusy()) {
+        await this.llm.waitUntilIdle(3500);
+      }
+      if (signal.aborted) return;
+
       try {
-        const found = await performWebSearch(userText);
-        if (found.length > 0) {
-          sources = found;
-          const searchBlock = formatSearchContextForPrompt(found);
-          extraContext = extraContext ? `${extraContext}\n\n${searchBlock}` : searchBlock;
+        this.chatView.updateStreamingMessage({
+          msgId: assistantMsg.id,
+          thinking: '',
+          content: '',
+          isThinking: false,
+          hasThinkBlock: false,
+          reasoningLevel,
+          statusText: `${variant.displayName} формирует ответ…`,
+        });
+
+        lastAccumulated = await this.llm.streamChat({
+          variant,
+          messages: contextMessages,
+          maxTokens: safeMaxTokens,
+          temperature: reasonMeta.temperature,
+          enableThinking,
+          signal,
+          onChunk: (accumulatedRaw) => {
+            const parsed = parseThinkStream(accumulatedRaw, suppressEmptyThink);
+            if (parsed.hasThinkBlock && !parsed.isThinking && thinkEndAt === null) {
+              thinkEndAt = Date.now();
+            }
+            if (this.store.get().activeChatId === chat.id) {
+              this.chatView.updateStreamingMessage({
+                msgId: assistantMsg.id,
+                thinking: parsed.thinking,
+                content: parsed.content,
+                isThinking: parsed.isThinking,
+                hasThinkBlock: parsed.hasThinkBlock,
+                reasoningLevel,
+                thinkingMs: thinkEndAt ? thinkEndAt - thinkStartAt : undefined,
+              });
+            }
+          },
+        });
+
+        const finalParsed = parseThinkStream(lastAccumulated, suppressEmptyThink);
+        assistantMsg.thinking = finalParsed.thinking || undefined;
+        assistantMsg.content = finalParsed.content || '';
+        assistantMsg.thinkingMs = thinkEndAt
+          ? thinkEndAt - thinkStartAt
+          : finalParsed.thinking
+            ? Date.now() - thinkStartAt
+            : undefined;
+        assistantMsg.aborted = signal.aborted;
+      } catch (err) {
+        const parsed = parseThinkStream(lastAccumulated, suppressEmptyThink);
+        assistantMsg.thinking = parsed.thinking || undefined;
+        assistantMsg.content = parsed.content || '';
+        if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          assistantMsg.aborted = true;
+        } else {
+          assistantMsg.error = err instanceof Error ? err.message : String(err);
         }
       } finally {
-        this.store.update({ moduleBusyText: null });
+        await saveMessage(assistantMsg);
+
+        const updatedChat: ChatThread = {
+          ...chat,
+          updatedAt: Date.now(),
+        };
+        await saveChat(updatedChat);
+
+        const curChats = this.store.get().chats.map((c) => (c.id === chat.id ? updatedChat : c));
+        const curMessages =
+          this.store.get().activeChatId === chat.id
+            ? this.store.get().messages.map((m) => (m.id === assistantMsg.id ? assistantMsg : m))
+            : this.store.get().messages;
+
+        this.store.update({
+          chats: this.sortChats(curChats),
+          messages: curMessages,
+          generatingStatus: '',
+        });
       }
-    }
 
-    // 4. Create assistant placeholder message and start streaming
-    const reasoningLevel = this.store.get().settings.reasoningLevel;
-    const assistantMsg: ChatMessage = {
-      id: createId('msg'),
-      chatId: chat.id,
-      role: 'assistant',
-      content: '',
-      thinking: '',
-      reasoningLevel,
-      createdAt: Date.now() + 1,
-      modelName: variant.displayName,
-      sources,
-    };
-
-    const activeList = [...prevMessages, userMsg, assistantMsg];
-    this.store.update({
-      messages: activeList,
-      isGenerating: true,
-      generatingStatus: 'Генерация…',
-    });
-
-    const systemPrompt = buildSystemPrompt(
-      reasoningLevel,
-      this.store.get().settings.customInstructions,
-      extraContext || undefined,
-    );
-
-    const historyForModel = [...prevMessages, userMsg].map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
-    const contextMessages = buildSlidingContext(
-      systemPrompt,
-      historyForModel,
-      this.store.get().hardware.contextBudgetTokens,
-    );
-
-    const reasonMeta = REASONING_META[reasoningLevel];
-    const maxTokens =
-      this.store.get().hardware.deviceKind === 'mobile'
-        ? reasonMeta.maxTokensMobile
-        : reasonMeta.maxTokensDesktop;
-
-    const enableThinking = reasoningLevel !== 'off';
-    const suppressEmptyThink = true;
-
-    this.abortController = new AbortController();
-    const thinkStartAt = Date.now();
-    let thinkEndAt: number | null = null;
-    let lastAccumulated = '';
-
-    try {
-      this.chatView.updateStreamingMessage({
-        msgId: assistantMsg.id,
-        thinking: '',
-        content: '',
-        isThinking: false,
-        hasThinkBlock: false,
-        reasoningLevel,
-        statusText: `${variant.displayName} формирует ответ…`,
-      });
-
-      lastAccumulated = await this.llm.streamChat({
-        variant,
-        messages: contextMessages,
-        maxTokens,
-        temperature: reasonMeta.temperature,
-        enableThinking,
-        signal: this.abortController.signal,
-        onChunk: (accumulatedRaw) => {
-          const parsed = parseThinkStream(accumulatedRaw, suppressEmptyThink);
-          if (parsed.hasThinkBlock && !parsed.isThinking && thinkEndAt === null) {
-            thinkEndAt = Date.now();
-          }
-          this.chatView.updateStreamingMessage({
-            msgId: assistantMsg.id,
-            thinking: parsed.thinking,
-            content: parsed.content,
-            isThinking: parsed.isThinking,
-            hasThinkBlock: parsed.hasThinkBlock,
-            reasoningLevel,
-            thinkingMs: thinkEndAt ? thinkEndAt - thinkStartAt : undefined,
-          });
-        },
-      });
-
-      const finalParsed = parseThinkStream(lastAccumulated, suppressEmptyThink);
-      assistantMsg.thinking = finalParsed.thinking || undefined;
-      assistantMsg.content = finalParsed.content || '';
-      assistantMsg.thinkingMs = thinkEndAt
-        ? thinkEndAt - thinkStartAt
-        : finalParsed.thinking
-          ? Date.now() - thinkStartAt
-          : undefined;
-      assistantMsg.aborted = this.abortController.signal.aborted;
-    } catch (err) {
-      const parsed = parseThinkStream(lastAccumulated, suppressEmptyThink);
-      assistantMsg.thinking = parsed.thinking || undefined;
-      assistantMsg.content = parsed.content || '';
-      assistantMsg.error = err instanceof Error ? err.message : String(err);
+      // 5. Auto-generate meaningful 2-5 word chat title after first exchange
+      if (isFirstExchange && assistantMsg.content && !assistantMsg.error && !chat.customTitled) {
+        void this.autoTitleChat(chat.id, userText, assistantMsg.content, variant);
+      }
     } finally {
       this.abortController = null;
-      await saveMessage(assistantMsg);
-
-      const updatedChat: ChatThread = {
-        ...chat,
-        updatedAt: Date.now(),
-      };
-      await saveChat(updatedChat);
-
-      const curChats = this.store.get().chats.map((c) => (c.id === chat.id ? updatedChat : c));
-      const curMessages = this.store.get().messages.map((m) => (m.id === assistantMsg.id ? assistantMsg : m));
-
       this.store.update({
-        chats: this.sortChats(curChats),
-        messages: curMessages,
         isGenerating: false,
         generatingStatus: '',
+        moduleBusyText: null,
       });
-    }
-
-    // 5. Auto-generate meaningful 2-5 word chat title after first exchange
-    if (isFirstExchange && assistantMsg.content && !assistantMsg.error && !chat.customTitled) {
-      void this.autoTitleChat(chat.id, userText, assistantMsg.content, variant);
     }
   }
 
@@ -718,6 +797,7 @@ export class AppShell {
       return;
     }
     const chat = await this.ensureActiveChat(prompt);
+    const isFirstExchange = this.store.get().messages.length === 0;
     const userMsg: ChatMessage = {
       id: createId('msg'),
       chatId: chat.id,
@@ -726,6 +806,8 @@ export class AppShell {
       createdAt: Date.now(),
     };
     await saveMessage(userMsg);
+    this.abortController = new AbortController();
+    const signal = this.abortController.signal;
     this.store.update({
       messages: [...this.store.get().messages, userMsg],
       isGenerating: true,
@@ -752,6 +834,7 @@ export class AppShell {
         activeVariant,
         llm: this.llm,
         vram: this.vram,
+        signal,
         onStatus: (text) => this.store.update({ moduleBusyText: text }),
       });
       assistantMsg.media = media;
@@ -759,12 +842,28 @@ export class AppShell {
         ? `Готово! Изображение создано **ouGPT Image 1** (адаптированный промпт: *${media.translatedPrompt.replace(/[*_`]/g, '')}*).`
         : 'Готово! Изображение создано **ouGPT Image 1**.';
     } catch (err) {
-      assistantMsg.error = `Ошибка ouGPT Image 1: ${err instanceof Error ? err.message : String(err)}`;
+      if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        assistantMsg.aborted = true;
+      } else {
+        assistantMsg.error = `Ошибка ouGPT Image 1: ${err instanceof Error ? err.message : String(err)}`;
+      }
     } finally {
+      this.abortController = null;
       await saveMessage(assistantMsg);
+      const updatedChat: ChatThread = {
+        ...chat,
+        updatedAt: Date.now(),
+        title: isFirstExchange && !chat.customTitled ? prompt.slice(0, 48) : chat.title,
+      };
+      await saveChat(updatedChat);
+      const curChats = this.store.get().chats.map((c) => (c.id === chat.id ? updatedChat : c));
       this.store.update({
+        chats: this.sortChats(curChats),
         loadedVariantId: this.llm.getLoadedVariantId(),
-        messages: [...this.store.get().messages, assistantMsg],
+        messages:
+          this.store.get().activeChatId === chat.id
+            ? [...this.store.get().messages, assistantMsg]
+            : this.store.get().messages,
         isGenerating: false,
         moduleBusyText: null,
       });
@@ -843,6 +942,7 @@ export class AppShell {
       return;
     }
     const chat = await this.ensureActiveChat(prompt);
+    const isFirstExchange = this.store.get().messages.length === 0;
     const userMsg: ChatMessage = {
       id: createId('msg'),
       chatId: chat.id,
@@ -851,6 +951,8 @@ export class AppShell {
       createdAt: Date.now(),
     };
     await saveMessage(userMsg);
+    this.abortController = new AbortController();
+    const signal = this.abortController.signal;
     this.store.update({
       messages: [...this.store.get().messages, userMsg],
       isGenerating: true,
@@ -886,17 +988,34 @@ export class AppShell {
               activeVariant,
               llm: this.llm,
               vram: this.vram,
+              signal,
               onStatus: (text) => this.store.update({ moduleBusyText: text }),
             });
       assistantMsg.media = res.media;
       assistantMsg.content = res.description;
     } catch (err) {
-      assistantMsg.error = `Ошибка генерации музыки: ${err instanceof Error ? err.message : String(err)}`;
+      if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        assistantMsg.aborted = true;
+      } else {
+        assistantMsg.error = `Ошибка генерации музыки: ${err instanceof Error ? err.message : String(err)}`;
+      }
     } finally {
+      this.abortController = null;
       await saveMessage(assistantMsg);
+      const updatedChat: ChatThread = {
+        ...chat,
+        updatedAt: Date.now(),
+        title: isFirstExchange && !chat.customTitled ? prompt.slice(0, 48) : chat.title,
+      };
+      await saveChat(updatedChat);
+      const curChats = this.store.get().chats.map((c) => (c.id === chat.id ? updatedChat : c));
       this.store.update({
+        chats: this.sortChats(curChats),
         loadedVariantId: this.llm.getLoadedVariantId(),
-        messages: [...this.store.get().messages, assistantMsg],
+        messages:
+          this.store.get().activeChatId === chat.id
+            ? [...this.store.get().messages, assistantMsg]
+            : this.store.get().messages,
         isGenerating: false,
         moduleBusyText: null,
       });

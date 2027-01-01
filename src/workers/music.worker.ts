@@ -85,10 +85,14 @@ async function runGenerate(req: MusicWorkerRequest): Promise<void> {
       guidance_scale: 3.0,
     });
 
-    const pcmRaw = audioValues.data;
-    if (!pcmRaw || !(pcmRaw instanceof Float32Array) || pcmRaw.length === 0) {
+    const rawData = audioValues?.data;
+    if (!rawData || rawData.length === 0) {
       throw new Error('ouGPT Music 1 не вернул аудиоданные.');
     }
+    const pcmRaw =
+      rawData instanceof Float32Array
+        ? rawData
+        : Float32Array.from(rawData as ArrayLike<number>);
 
     const sampleRate = 32000;
     const actualDuration = pcmRaw.length / sampleRate;

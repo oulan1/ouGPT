@@ -70,7 +70,7 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,png,woff2,ico}'],
+        globPatterns: ['**/*.{js,mjs,css,html,svg,png,woff2,ico}'],
         globIgnores: ['**/*.wasm'],
         maximumFileSizeToCacheInBytes: 15 * 1024 * 1024,
         navigateFallback: '/ouGPT/index.html',
@@ -80,12 +80,12 @@ export default defineConfig({
         skipWaiting: true,
         runtimeCaching: [
           {
-            urlPattern: /\.wasm(\?.*)?$/i,
+            urlPattern: /(\.wasm|ort-wasm.*\.mjs)(\?.*)?$/i,
             handler: 'CacheFirst',
             options: {
               cacheName: 'ougpt-runtime-wasm-v1',
               expiration: {
-                maxEntries: 16,
+                maxEntries: 24,
                 maxAgeSeconds: 60 * 60 * 24 * 90,
               },
               cacheableResponse: {

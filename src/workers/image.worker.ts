@@ -64,11 +64,11 @@ async function fetchCachedArrayBuffer(
     offset += ch.byteLength;
   }
 
-  // Persist into dedicated Cache API bucket so subsequent generations work fully offline.
+  // Persist into dedicated Cache API bucket without duplicating the 600 MB buffer via .slice().
   try {
     await cache.put(
       url,
-      new Response(combined.slice().buffer, {
+      new Response(combined, {
         status: 200,
         headers: {
           'Content-Type': res.headers.get('content-type') || 'application/octet-stream',
@@ -108,7 +108,7 @@ function createSeededRandn(seed: number, length: number, sigma: number): Float32
 }
 
 function buildTimestepTensor(session: ort.InferenceSession, inputName: string, timestep: number): ort.Tensor {
-  const meta = session.inputMetadata.find((m) => m.name === inputName);
+  const meta = session.inputMetadata?.find((m) => m.name === inputName);
   const dtype = meta && 'type' in meta ? meta.type : 'float32';
   if (dtype === 'int64') {
     return new ort.Tensor('int64', new BigInt64Array([BigInt(timestep)]), [1]);
@@ -137,6 +137,12 @@ async function runGenerate(prompt: string, seed: number): Promise<void> {
     post({ type: 'progress', progress: pct, status: `Загрузка ouGPT Image 1: ${label}…` });
   };
 
+  const sessionOpts: ort.InferenceSession.SessionOptions = {
+    executionProviders: ['webgpu'],
+    graphOptimizationLevel: 'all',
+  };
+
+  // Stage 1: Tokenizer + CLIP text encoder (released before downloading UNet to minimize peak RAM).
   const vocabBuf = await fetchCachedArrayBuffer(
     cache,
     cfg.baseUrl + cfg.files.vocab,
@@ -153,7 +159,13 @@ async function runGenerate(prompt: string, seed: number): Promise<void> {
   );
   completed += weights.merges;
 
-  const textEncBuf = await fetchCachedArrayBuffer(
+  const decoder = new TextDecoder();
+  const vocabJson = JSON.parse(decoder.decode(vocabBuf)) as Record<string, number>;
+  const mergesTxt = decoder.decode(mergesBuf);
+  const tokenizer = new ClipBpeTokenizer(vocabJson, mergesTxt);
+  const inputIds = tokenizer.encode(prompt);
+
+  let textEncBuf: ArrayBuffer | null = await fetchCachedArrayBuffer(
     cache,
     cfg.baseUrl + cfg.files.textEncoder,
     'текстового энкодера',
@@ -161,35 +173,9 @@ async function runGenerate(prompt: string, seed: number): Promise<void> {
   );
   completed += weights.textEncoder;
 
-  const unetBuf = await fetchCachedArrayBuffer(
-    cache,
-    cfg.baseUrl + cfg.files.unet,
-    'UNet',
-    reportDownload(weights.unet, 'основная сеть'),
-  );
-  completed += weights.unet;
-
-  const vaeBuf = await fetchCachedArrayBuffer(
-    cache,
-    cfg.baseUrl + cfg.files.vaeDecoder,
-    'декодера изображения',
-    reportDownload(weights.vaeDecoder, 'декодер'),
-  );
-  completed += weights.vaeDecoder;
-
-  const decoder = new TextDecoder();
-  const vocabJson = JSON.parse(decoder.decode(vocabBuf)) as Record<string, number>;
-  const mergesTxt = decoder.decode(mergesBuf);
-  const tokenizer = new ClipBpeTokenizer(vocabJson, mergesTxt);
-  const inputIds = tokenizer.encode(prompt);
-
-  const sessionOpts: ort.InferenceSession.SessionOptions = {
-    executionProviders: ['webgpu'],
-    graphOptimizationLevel: 'all',
-  };
-
-  post({ type: 'progress', progress: 84, status: 'Подготовка кодировщика…' });
+  post({ type: 'progress', progress: Math.max(26, Math.round(completed * 82)), status: 'Подготовка кодировщика…' });
   const textSession = await ort.InferenceSession.create(new Uint8Array(textEncBuf), sessionOpts);
+  textEncBuf = null;
   const textInputName = textSession.inputNames[0];
   const textOut = await textSession.run({
     [textInputName]: new ort.Tensor('int64', inputIds, [1, 77]),
@@ -198,6 +184,15 @@ async function runGenerate(prompt: string, seed: number): Promise<void> {
   const encHidden = textOut[encHiddenName];
   const encData = new Float32Array(encHidden.data as Float32Array);
   await textSession.release();
+
+  // Stage 2: One-step UNet (released before loading VAE decoder).
+  let unetBuf: ArrayBuffer | null = await fetchCachedArrayBuffer(
+    cache,
+    cfg.baseUrl + cfg.files.unet,
+    'UNet',
+    reportDownload(weights.unet, 'основная сеть'),
+  );
+  completed += weights.unet;
 
   post({ type: 'progress', progress: 90, status: 'Генерация изображения (1 шаг)…' });
   const latentLen = 1 * 4 * 64 * 64;
@@ -209,6 +204,7 @@ async function runGenerate(prompt: string, seed: number): Promise<void> {
   }
 
   const unetSession = await ort.InferenceSession.create(new Uint8Array(unetBuf), sessionOpts);
+  unetBuf = null;
   const tName = unetSession.inputNames.find((n) => n.includes('time')) ?? unetSession.inputNames[1];
   const sName = unetSession.inputNames.find((n) => n.includes('sample')) ?? unetSession.inputNames[0];
   const eName = unetSession.inputNames.find((n) => n.includes('encoder')) ?? unetSession.inputNames[2];
@@ -219,7 +215,7 @@ async function runGenerate(prompt: string, seed: number): Promise<void> {
     [eName]: new ort.Tensor('float32', encData, [1, 77, 768]),
   });
   const epsTensor = unetOut[unetSession.outputNames[0]];
-  const epsData = epsTensor.data as Float32Array;
+  const epsData = new Float32Array(epsTensor.data as Float32Array);
   await unetSession.release();
 
   const x0 = new Float32Array(latentLen);
@@ -227,8 +223,18 @@ async function runGenerate(prompt: string, seed: number): Promise<void> {
     x0[i] = x[i] - cfg.sigma * epsData[i];
   }
 
+  // Stage 3: TAESD VAE decoder -> 512x512 RGBA.
+  let vaeBuf: ArrayBuffer | null = await fetchCachedArrayBuffer(
+    cache,
+    cfg.baseUrl + cfg.files.vaeDecoder,
+    'декодера изображения',
+    reportDownload(weights.vaeDecoder, 'декодер'),
+  );
+  completed += weights.vaeDecoder;
+
   post({ type: 'progress', progress: 96, status: 'Декодирование 512×512…' });
   const vaeSession = await ort.InferenceSession.create(new Uint8Array(vaeBuf), sessionOpts);
+  vaeBuf = null;
   const vaeOut = await vaeSession.run({
     [vaeSession.inputNames[0]]: new ort.Tensor('float32', x0, [1, 4, 64, 64]),
   });

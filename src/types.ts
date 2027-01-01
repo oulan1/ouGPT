@@ -15,6 +15,7 @@ export interface TextModelVariant {
   modelLibUrl: string;
   weightsBytes: number;
   vramGB: number;
+  contextWindowSize: number;
   description: string;
   overrides?: {
     context_window_size?: number;

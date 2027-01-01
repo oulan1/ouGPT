@@ -33,9 +33,12 @@ function isWeatherQuery(query: string): boolean {
   return /(погод|температур|прогноз|дождь|снег|ветер|weather|forecast|temperature)/i.test(query);
 }
 
-function extractCityForWeather(query: string): string {
+export function extractCityForWeather(query: string): string {
+  const stopWords =
+    /(?<![\p{L}\p{N}])(?:какая|какой|сейчас|сегодня|завтра|погода|погоду|прогноз|температура|в|во|город|городе|weather|forecast|in|today|tomorrow)(?![\p{L}\p{N}])/giu;
   const cleaned = query
-    .replace(/(какая|какой|сейчас|сегодня|завтра|погода|погоду|прогноз|температура|в|во|город|городе|weather|forecast|in|today|tomorrow|\?|\.|,)/gi, ' ')
+    .replace(stopWords, ' ')
+    .replace(/[?.,!:;]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   return cleaned || (containsCyrillic(query) ? 'Москва' : 'London');

@@ -10,14 +10,20 @@ describe('resolveVariantForProfile & shader-f16 fallback', () => {
     expect(mini.enabled).toBe(true);
     expect(mini.variant.quant).toBe('q4f16_1');
     expect(mini.variant.supportsNativeThinking).toBe(false);
+    expect(mini.variant.contextWindowSize).toBe(4096);
+    expect(mini.variant.overrides?.context_window_size).toBe(4096);
 
     expect(std.enabled).toBe(true);
     expect(std.variant.quant).toBe('q4f16_1');
     expect(std.variant.supportsNativeThinking).toBe(true);
+    expect(std.variant.contextWindowSize).toBe(4096);
+    expect(std.variant.overrides?.context_window_size).toBe(4096);
 
     expect(pro.enabled).toBe(true);
     expect(pro.variant.quant).toBe('q4f16_1');
     expect(pro.variant.supportsNativeThinking).toBe(false);
+    expect(pro.variant.contextWindowSize).toBe(8192);
+    expect(pro.variant.overrides?.context_window_size).toBe(8192);
     expect(pro.variant.overrides?.conv_config?.stop_token_ids).toEqual([151645, 151643]);
     expect(pro.variant.overrides?.prefill_chunk_size).toBe(1024);
   });
@@ -34,6 +40,8 @@ describe('resolveVariantForProfile & shader-f16 fallback', () => {
     expect(std.variant.quant).toBe('q4f32_1');
     expect(std.variant.modelUrl).toContain('Qwen3-4B-abliterated-q4f32_1-MLC');
     expect(std.variant.supportsNativeThinking).toBe(true);
+    expect(std.variant.contextWindowSize).toBe(4096);
+    expect(std.variant.overrides?.context_window_size).toBe(4096);
 
     expect(pro.enabled).toBe(false);
     expect(pro.disabledReason).toContain('shader-f16');

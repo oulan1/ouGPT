@@ -26,6 +26,10 @@ export async function estimateStorageUsage(): Promise<{ usageBytes: number; quot
 export async function isTextVariantCached(variantId: string): Promise<boolean> {
   if (typeof caches === 'undefined') return false;
   try {
+    // Avoid calling WebLLM's hasModelInCache() when the bucket does not exist,
+    // because caches.open('webllm/model') creates an empty cache entry as a side effect.
+    const names = await caches.keys();
+    if (!names.includes('webllm/model')) return false;
     return await hasModelInCache(variantId, buildWebLLMAppConfig());
   } catch {
     return false;

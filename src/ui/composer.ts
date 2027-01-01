@@ -41,6 +41,10 @@ export class ComposerView {
   private modelOpen = false;
   private reasonOpen = false;
   private lastState: AppState | null = null;
+  private lastAttachKey = '';
+  private lastToolsKey = '';
+  private lastReasonKey = '';
+  private lastModelStructureKey = '';
 
   constructor(private readonly cb: ComposerCallbacks) {
     this.element = document.createElement('div');
@@ -201,12 +205,18 @@ export class ComposerView {
         return;
       }
       const baseText = this.textarea.value.trim();
+      let finalAccum = '';
       const started = this.voice.start({
         onTranscript: (text, isFinal) => {
-          this.textarea.value = baseText ? `${baseText} ${text}` : text;
-          this.autoResize();
           if (isFinal) {
+            finalAccum = finalAccum ? `${finalAccum} ${text}` : text;
+            this.textarea.value = baseText ? `${baseText} ${finalAccum}` : finalAccum;
+            this.autoResize();
             this.textarea.focus();
+          } else {
+            const combined = [baseText, finalAccum, text].filter(Boolean).join(' ');
+            this.textarea.value = combined;
+            this.autoResize();
           }
         },
         onError: (msg) => showToast(msg, 'warning'),
@@ -266,6 +276,10 @@ export class ComposerView {
 
   private renderAttachments(): void {
     const showSearchChip = Boolean(this.lastState?.settings.webSearchEnabled && this.lastState?.online);
+    const key = `${showSearchChip ? 1 : 0}|${this.attachments.map((a) => `${a.id}:${a.kind}`).join(',')}`;
+    if (key === this.lastAttachKey) return;
+    this.lastAttachKey = key;
+
     if (this.attachments.length === 0 && !showSearchChip) {
       this.attachStrip.hidden = true;
       this.attachStrip.innerHTML = '';
@@ -322,6 +336,10 @@ export class ComposerView {
   private renderToolsMenu(state: AppState): void {
     const searchDisabled = !state.online;
     const imageDisabled = !state.hardware.imageSupported;
+    const key = `${searchDisabled ? 1 : 0}|${state.settings.webSearchEnabled ? 1 : 0}|${imageDisabled ? 1 : 0}|${state.hardware.imageDisabledReason ?? ''}`;
+    if (key === this.lastToolsKey) return;
+    this.lastToolsKey = key;
+
     const searchTitle = searchDisabled ? 'Недоступно в офлайн-режиме' : 'Поиск актуальной информации в сети';
     const imageTitle = imageDisabled
       ? (state.hardware.imageDisabledReason ?? 'Недоступно на данном устройстве')
@@ -352,6 +370,42 @@ export class ComposerView {
 
   private renderModelMenu(state: AppState): void {
     const { hardware, settings, cachedVariantIds, modelDownloads, online } = state;
+    const structureKey = ORDERED_PROFILES.map(({ profileId }) => {
+      const resolved = resolveVariantForProfile(profileId, hardware.hasShaderF16);
+      const dl = modelDownloads[resolved.variant.id];
+      const status = dl?.status ?? 'idle';
+      return [
+        profileId,
+        resolved.enabled ? 1 : 0,
+        settings.selectedProfile === profileId ? 1 : 0,
+        hardware.recommendedProfile === profileId ? 1 : 0,
+        cachedVariantIds.has(resolved.variant.id) ? 1 : 0,
+        status,
+        online ? 1 : 0,
+        hardware.hasWebGPU ? 1 : 0,
+      ].join(':');
+    }).join('|');
+
+    if (structureKey === this.lastModelStructureKey) {
+      // Patch downloading progress bars in place so CSS width transitions glide smoothly.
+      for (const { profileId } of ORDERED_PROFILES) {
+        const resolved = resolveVariantForProfile(profileId, hardware.hasShaderF16);
+        const dl = modelDownloads[resolved.variant.id];
+        if (dl?.status !== 'downloading') continue;
+        const row = this.modelMenu.querySelector<HTMLElement>(`[data-select-profile="${profileId}"]`);
+        if (!row) continue;
+        const pct = Math.max(0, Math.min(100, Math.round(dl.progress)));
+        const fill = row.querySelector<HTMLElement>('.model-progress-fill');
+        const pctEl = row.querySelector<HTMLElement>('.model-progress-pct');
+        const metaEl = row.querySelector<HTMLElement>('.model-row-meta');
+        if (fill) fill.style.width = `${pct}%`;
+        if (pctEl) pctEl.textContent = `${pct}%`;
+        if (metaEl && dl.text) metaEl.textContent = dl.text;
+      }
+      return;
+    }
+    this.lastModelStructureKey = structureKey;
+
     const rows = ORDERED_PROFILES.map(({ profileId, displayName }) => {
       const resolved = resolveVariantForProfile(profileId, hardware.hasShaderF16);
       const { variant, enabled, disabledReason } = resolved;
@@ -426,6 +480,9 @@ export class ComposerView {
 
   private renderReasonMenu(state: AppState): void {
     const isInfUnlocked = state.subscription.plan === 'infinity';
+    const key = `${isInfUnlocked ? 1 : 0}|${state.settings.reasoningLevel}`;
+    if (key === this.lastReasonKey) return;
+    this.lastReasonKey = key;
     const order: ReasoningLevel[] = ['off', 'medium', 'high', 'infinity'];
     this.reasonMenu.innerHTML = order
       .map((level) => {

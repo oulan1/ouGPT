@@ -19,7 +19,11 @@ export const TEXT_VARIANTS: Record<string, TextModelVariant> = {
     modelLibUrl: `${WASM_BASE}Qwen2-1.5B-Instruct-q4f16_1_cs1k-webgpu.wasm`,
     weightsBytes: Math.round(828.3 * MIB),
     vramGB: 1.63,
+    contextWindowSize: 4096,
     description: 'Компактная и быстрая модель для смартфонов и лёгких ноутбуков',
+    overrides: {
+      context_window_size: 4096,
+    },
   },
   standard_f16: {
     id: 'ougpt-1-q4f16',
@@ -33,7 +37,11 @@ export const TEXT_VARIANTS: Record<string, TextModelVariant> = {
     modelLibUrl: `${WASM_BASE}Qwen3-4B-q4f16_1_cs1k-webgpu.wasm`,
     weightsBytes: Math.round(2158.1 * MIB),
     vramGB: 3.43,
+    contextWindowSize: 4096,
     description: 'Сбалансированная модель с нативным режимом размышлений',
+    overrides: {
+      context_window_size: 4096,
+    },
   },
   standard_f32: {
     id: 'ougpt-1-q4f32',
@@ -47,7 +55,11 @@ export const TEXT_VARIANTS: Record<string, TextModelVariant> = {
     modelLibUrl: `${WASM_BASE}Qwen3-4B-q4f32_1_cs1k-webgpu.wasm`,
     weightsBytes: Math.round(2158.1 * MIB),
     vramGB: 4.33,
+    contextWindowSize: 4096,
     description: 'Совместимый режим без shader-f16 (~4.33 GiB VRAM)',
+    overrides: {
+      context_window_size: 4096,
+    },
   },
   pro_f16: {
     id: 'ougpt-1-pro-q4f16',
@@ -61,6 +73,7 @@ export const TEXT_VARIANTS: Record<string, TextModelVariant> = {
     modelLibUrl: `${WASM_BASE}Qwen2-7B-Instruct-q4f16_1_cs1k-webgpu.wasm`,
     weightsBytes: Math.round(4085.8 * MIB),
     vramGB: 5.11,
+    contextWindowSize: 8192,
     description: 'Флагманская модель для ПК с дискретной видеокартой',
     overrides: {
       context_window_size: 8192,

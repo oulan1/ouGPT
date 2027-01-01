@@ -1,20 +1,24 @@
+let logoGradSeq = 0;
+
 const attrs = (size: number) =>
   `viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"`;
 
 export const icons = {
-  logo: (size = 24) =>
-    `<svg viewBox="0 0 48 48" width="${size}" height="${size}" fill="none" aria-hidden="true">
+  logo: (size = 24) => {
+    const gid = `ouLogoGrad_${++logoGradSeq}`;
+    return `<svg viewBox="0 0 48 48" width="${size}" height="${size}" fill="none" aria-hidden="true">
       <defs>
-        <linearGradient id="ouLogoGrad" x1="6" y1="6" x2="42" y2="42" gradientUnits="userSpaceOnUse">
+        <linearGradient id="${gid}" x1="6" y1="6" x2="42" y2="42" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stop-color="#f3e8ff"/>
           <stop offset="40%" stop-color="#a855f7"/>
           <stop offset="100%" stop-color="#6d28d9"/>
         </linearGradient>
       </defs>
-      <path d="M24 4C25.4 16.5 31.5 22.6 44 24C31.5 25.4 25.4 31.5 24 44C22.6 31.5 16.5 25.4 4 24C16.5 22.6 22.6 16.5 24 4Z" fill="url(#ouLogoGrad)"/>
+      <path d="M24 4C25.4 16.5 31.5 22.6 44 24C31.5 25.4 25.4 31.5 24 44C22.6 31.5 16.5 25.4 4 24C16.5 22.6 22.6 16.5 24 4Z" fill="url(#${gid})"/>
       <circle cx="24" cy="24" r="4.6" fill="#07060b"/>
       <circle cx="24" cy="24" r="2.1" fill="#f5f3ff"/>
-    </svg>`,
+    </svg>`;
+  },
 
   newChat: (size = 18) =>
     `<svg ${attrs(size)}><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`,

@@ -56,9 +56,14 @@ export async function generateMusicWithNeural(params: {
   llm: LocalLLMEngine;
   vram: VramSwapManager;
   onStatus: (text: string) => void;
+  signal?: AbortSignal;
 }): Promise<{ media: GeneratedMedia; description: string }> {
   let effectivePrompt = params.prompt.trim();
   let translatedPrompt: string | undefined;
+
+  if (params.signal?.aborted) {
+    throw new DOMException('Генерация музыки остановлена.', 'AbortError');
+  }
 
   if (containsCyrillic(effectivePrompt) && params.activeVariant && params.llm.isLoaded()) {
     params.onStatus('Подготовка музыкального описания…');
@@ -75,28 +80,56 @@ export async function generateMusicWithNeural(params: {
     }
   }
 
+  if (params.signal?.aborted) {
+    throw new DOMException('Генерация музыки остановлена.', 'AbortError');
+  }
+
   const result = await params.vram.runWithModule({
     module: 'music',
     onStatus: params.onStatus,
     restoreLlmAfter: true,
+    signal: params.signal,
     task: (registerCleanup) =>
       new Promise<{ wav: ArrayBuffer; durationSec: number }>((resolve, reject) => {
         const worker = new Worker(new URL('../workers/music.worker.ts', import.meta.url), {
           type: 'module',
         });
-        registerCleanup(() => worker.terminate());
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          worker.terminate();
+          reject(new DOMException('Генерация музыки остановлена.', 'AbortError'));
+        };
+        if (params.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        params.signal?.addEventListener('abort', onAbort, { once: true });
+        registerCleanup(() => {
+          params.signal?.removeEventListener('abort', onAbort);
+          worker.terminate();
+        });
 
         worker.onmessage = (ev: MessageEvent<MusicWorkerResponse>) => {
+          if (settled) return;
           const msg = ev.data;
           if (msg.type === 'progress') {
             params.onStatus(`${msg.status} (${msg.progress}%)`);
           } else if (msg.type === 'result') {
+            settled = true;
+            params.signal?.removeEventListener('abort', onAbort);
             resolve({ wav: msg.wav, durationSec: msg.durationSec });
           } else if (msg.type === 'error') {
+            settled = true;
+            params.signal?.removeEventListener('abort', onAbort);
             reject(new Error(msg.message));
           }
         };
         worker.onerror = (err) => {
+          if (settled) return;
+          settled = true;
+          params.signal?.removeEventListener('abort', onAbort);
           reject(new Error(err.message || 'Сбой рабочего потока ouGPT Music 1'));
         };
 

@@ -28,8 +28,11 @@ export class ChatView {
   private scroller: HTMLElement;
   private inner: HTMLElement;
   private manualThinkOpen = new Map<string, boolean>();
+  private prevStreamingThinking = new Map<string, boolean>();
   private renderedMsgIds: string[] = [];
   private renderedChatId: string | null = null;
+  private renderedSnapshotKey = '';
+  private renderedAllowPreview = true;
   private allowDesktopPreview = true;
   private userImgUrls = new Map<string, string>();
 
@@ -145,6 +148,7 @@ export class ChatView {
   ): string {
     const isInfinity = reasoningLevel === 'infinity';
     const userChoice = this.manualThinkOpen.get(msgId);
+    // Keep collapsed by default; auto-expand only if generation finished with thinking text and no final answer.
     const isOpen = userChoice !== undefined ? userChoice : false;
     const label = isThinkingActive
       ? isInfinity
@@ -210,6 +214,9 @@ export class ChatView {
     const thinkHost = document.createElement('div');
     thinkHost.className = 'msg-think-host';
     if (msg.thinking) {
+      if (!msg.content && !msg.error && !state.isGenerating && !this.manualThinkOpen.has(msg.id)) {
+        this.manualThinkOpen.set(msg.id, true);
+      }
       thinkHost.innerHTML = this.buildThinkCardHtml(
         msg.id,
         msg.thinking,
@@ -303,11 +310,16 @@ export class ChatView {
     if (state.activeChatId !== this.renderedChatId) {
       this.renderedChatId = state.activeChatId;
       this.renderedMsgIds = [];
+      this.renderedSnapshotKey = '';
+      this.prevStreamingThinking.clear();
       for (const u of this.userImgUrls.values()) URL.revokeObjectURL(u);
       this.userImgUrls.clear();
     }
 
     if (state.messages.length === 0) {
+      const emptyKey = `empty|${state.profile?.nickname ?? ''}|${state.hardware.hasWebGPU ? 1 : 0}`;
+      if (emptyKey === this.renderedSnapshotKey) return;
+      this.renderedSnapshotKey = emptyKey;
       this.renderedMsgIds = [];
       this.renderEmptyState(state);
       return;
@@ -318,14 +330,32 @@ export class ChatView {
       nextIds.length === this.renderedMsgIds.length &&
       nextIds.every((id, idx) => id === this.renderedMsgIds[idx]);
 
-    // Full rebuild only when message list changes shape or isn't streaming in-place
+    const snapshotKey = [
+      state.activeChatId ?? '',
+      state.isGenerating ? 1 : 0,
+      this.allowDesktopPreview ? 1 : 0,
+      ...state.messages.map(
+        (m) =>
+          `${m.id}:${m.content.length}:${m.thinking?.length ?? 0}:${m.error ?? ''}:${m.aborted ? 1 : 0}:${m.media ? m.media.filename : ''}:${m.sources?.length ?? 0}:${m.modelName ?? ''}`,
+      ),
+    ].join('|');
+
+    if (snapshotKey === this.renderedSnapshotKey && this.allowDesktopPreview === this.renderedAllowPreview) {
+      return;
+    }
+
+    // Full rebuild only when message list actually changes (not on sidebar toggle, search, offline toggle, or downloads).
     if (!sameShape || !state.isGenerating) {
       this.inner.innerHTML = '';
       for (const msg of state.messages) {
         this.inner.appendChild(this.createMessageNode(msg, state));
       }
       this.renderedMsgIds = nextIds;
+      this.renderedSnapshotKey = snapshotKey;
+      this.renderedAllowPreview = this.allowDesktopPreview;
       this.scrollToBottom();
+    } else {
+      this.renderedSnapshotKey = snapshotKey;
     }
   }
 
@@ -342,19 +372,55 @@ export class ChatView {
     const article = this.inner.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(params.msgId)}"]`);
     if (!article) return;
 
+    const wasThinking = this.prevStreamingThinking.get(params.msgId) ?? false;
+    this.prevStreamingThinking.set(params.msgId, params.isThinking);
+    // Auto-collapse smoothly right when </think> closes (user can still manually re-open it afterwards).
+    if (wasThinking && !params.isThinking) {
+      this.manualThinkOpen.set(params.msgId, false);
+    }
+
     const thinkHost = article.querySelector('.msg-think-host') as HTMLElement | null;
     if (thinkHost) {
       if (params.hasThinkBlock || params.thinking) {
-        const shouldAutoOpen = this.manualThinkOpen.get(params.msgId);
-        thinkHost.innerHTML = this.buildThinkCardHtml(
-          params.msgId,
-          params.thinking,
-          params.isThinking,
-          params.reasoningLevel,
-          params.thinkingMs,
-        );
-        if (shouldAutoOpen) {
-          thinkHost.querySelector('.think-card')?.classList.add('is-open');
+        const isInfinity = params.reasoningLevel === 'infinity';
+        const isOpen = this.manualThinkOpen.get(params.msgId) ?? false;
+        const label = params.isThinking
+          ? isInfinity
+            ? 'Думает (Infinity)…'
+            : 'Думает…'
+          : params.thinkingMs
+            ? `Ход мыслей · ${(params.thinkingMs / 1000).toFixed(1)} с`
+            : 'Ход мыслей';
+
+        const existingCard = thinkHost.querySelector<HTMLElement>('.think-card');
+        if (existingCard) {
+          existingCard.classList.toggle('is-thinking', params.isThinking);
+          existingCard.classList.toggle('is-infinity', isInfinity);
+          existingCard.classList.toggle('is-open', isOpen);
+          const labelEl = existingCard.querySelector<HTMLElement>('.think-label');
+          if (labelEl) labelEl.textContent = label;
+          const contentEl = existingCard.querySelector<HTMLElement>('.think-content');
+          if (contentEl && contentEl.textContent !== params.thinking) {
+            const nearBottom =
+              contentEl.scrollHeight - contentEl.scrollTop - contentEl.clientHeight < 48;
+            contentEl.textContent = params.thinking;
+            if (nearBottom) contentEl.scrollTop = contentEl.scrollHeight;
+          }
+          const pulse = existingCard.querySelector('.think-pulse-dots');
+          if (params.isThinking && !pulse) {
+            const chev = existingCard.querySelector('.think-chevron');
+            chev?.insertAdjacentHTML('beforebegin', '<span class="think-pulse-dots"><i></i><i></i><i></i></span>');
+          } else if (!params.isThinking && pulse) {
+            pulse.remove();
+          }
+        } else {
+          thinkHost.innerHTML = this.buildThinkCardHtml(
+            params.msgId,
+            params.thinking,
+            params.isThinking,
+            params.reasoningLevel,
+            params.thinkingMs,
+          );
         }
       } else {
         thinkHost.innerHTML = '';

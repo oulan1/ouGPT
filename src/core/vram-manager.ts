@@ -25,9 +25,14 @@ export class VramSwapManager {
     task: (registerCleanup: (fn: () => void) => void) => Promise<T>;
     onStatus?: (message: string) => void;
     restoreLlmAfter?: boolean;
+    signal?: AbortSignal;
   }): Promise<T> {
     const shouldRestore = (params.restoreLlmAfter ?? true) && this.llm.isLoaded() && this.lastLlmVariant !== null;
     const prevVariant = this.lastLlmVariant;
+
+    if (params.signal?.aborted) {
+      throw new DOMException('Операция отменена пользователем.', 'AbortError');
+    }
 
     if (this.llm.isLoaded()) {
       params.onStatus?.('Освобождение видеопамяти…');
@@ -62,7 +67,7 @@ export class VramSwapManager {
         }
       }
 
-      if (shouldRestore && prevVariant) {
+      if (shouldRestore && prevVariant && !params.signal?.aborted) {
         params.onStatus?.(`Восстановление ${prevVariant.displayName} из кэша…`);
         try {
           await this.llm.load(prevVariant, (r) => {

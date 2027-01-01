@@ -28,9 +28,14 @@ export async function generateImageWithOuImage(params: {
   llm: LocalLLMEngine;
   vram: VramSwapManager;
   onStatus: (text: string) => void;
+  signal?: AbortSignal;
 }): Promise<GeneratedMedia> {
   let effectivePrompt = params.prompt.trim();
   let translatedPrompt: string | undefined;
+
+  if (params.signal?.aborted) {
+    throw new DOMException('Генерация изображения остановлена.', 'AbortError');
+  }
 
   // Silently translate Russian prompt to English via loaded ouGPT 1 BEFORE VRAM swap unload.
   if (containsCyrillic(effectivePrompt) && params.activeVariant && params.llm.isLoaded()) {
@@ -48,28 +53,56 @@ export async function generateImageWithOuImage(params: {
     }
   }
 
+  if (params.signal?.aborted) {
+    throw new DOMException('Генерация изображения остановлена.', 'AbortError');
+  }
+
   const rawResult = await params.vram.runWithModule({
     module: 'image',
     onStatus: params.onStatus,
     restoreLlmAfter: true,
+    signal: params.signal,
     task: (registerCleanup) =>
       new Promise<{ width: number; height: number; rgba: ArrayBuffer }>((resolve, reject) => {
         const worker = new Worker(new URL('../workers/image.worker.ts', import.meta.url), {
           type: 'module',
         });
-        registerCleanup(() => worker.terminate());
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          worker.terminate();
+          reject(new DOMException('Генерация изображения остановлена.', 'AbortError'));
+        };
+        if (params.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        params.signal?.addEventListener('abort', onAbort, { once: true });
+        registerCleanup(() => {
+          params.signal?.removeEventListener('abort', onAbort);
+          worker.terminate();
+        });
 
         worker.onmessage = (ev: MessageEvent<ImageWorkerResponse>) => {
+          if (settled) return;
           const msg = ev.data;
           if (msg.type === 'progress') {
             params.onStatus(`${msg.status} (${msg.progress}%)`);
           } else if (msg.type === 'result') {
+            settled = true;
+            params.signal?.removeEventListener('abort', onAbort);
             resolve({ width: msg.width, height: msg.height, rgba: msg.rgba });
           } else if (msg.type === 'error') {
+            settled = true;
+            params.signal?.removeEventListener('abort', onAbort);
             reject(new Error(msg.message));
           }
         };
         worker.onerror = (err) => {
+          if (settled) return;
+          settled = true;
+          params.signal?.removeEventListener('abort', onAbort);
           reject(new Error(err.message || 'Сбой рабочего потока ouGPT Image 1'));
         };
 
