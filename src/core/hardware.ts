@@ -125,10 +125,10 @@ export async function detectHardware(): Promise<HardwareProfile> {
 
   const contextBudgetTokens =
     deviceKind === 'mobile'
-      ? 2560
+      ? 4096
       : recommendedProfile === 'pro'
-        ? 6144
-        : 4096;
+        ? 12288
+        : 8192;
 
   return {
     deviceKind,

@@ -52,6 +52,9 @@ export async function generateMusicWithSynth(params: {
 export async function generateMusicWithNeural(params: {
   prompt: string;
   durationSec?: number;
+  musicModelId?: string;
+  hasShaderF16?: boolean;
+  displayName?: string;
   activeVariant: TextModelVariant | null;
   llm: LocalLLMEngine;
   vram: VramSwapManager;
@@ -60,6 +63,7 @@ export async function generateMusicWithNeural(params: {
 }): Promise<{ media: GeneratedMedia; description: string }> {
   let effectivePrompt = params.prompt.trim();
   let translatedPrompt: string | undefined;
+  const label = params.displayName ?? 'ouGPT Music 1';
 
   if (params.signal?.aborted) {
     throw new DOMException('Генерация музыки остановлена.', 'AbortError');
@@ -130,13 +134,15 @@ export async function generateMusicWithNeural(params: {
           if (settled) return;
           settled = true;
           params.signal?.removeEventListener('abort', onAbort);
-          reject(new Error(err.message || 'Сбой рабочего потока ouGPT Music 1'));
+          reject(new Error(err.message || `Сбой рабочего потока ${label}`));
         };
 
         const req: MusicWorkerRequest = {
           type: 'generate',
           prompt: effectivePrompt,
           durationSec: params.durationSec ?? 10,
+          musicModelId: params.musicModelId,
+          hasShaderF16: params.hasShaderF16,
         };
         worker.postMessage(req);
       }),
@@ -153,6 +159,6 @@ export async function generateMusicWithNeural(params: {
       engineLabel: 'ouGPT Music 1',
       durationSec: result.durationSec,
     },
-    description: `Сгенерирована инструментальная композиция через **ouGPT Music 1** (${Math.round(result.durationSec)} с).`,
+    description: `Сгенерирована инструментальная композиция через **${label}** (${Math.round(result.durationSec)} с).`,
   };
 }

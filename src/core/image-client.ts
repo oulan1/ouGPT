@@ -24,6 +24,8 @@ async function rgbaBufferToPngBlob(width: number, height: number, rgbaBuffer: Ar
 
 export async function generateImageWithOuImage(params: {
   prompt: string;
+  imageModelId?: string;
+  displayName?: 'ouGPT Image 1' | 'ouGPT Image 1 Turbo';
   activeVariant: TextModelVariant | null;
   llm: LocalLLMEngine;
   vram: VramSwapManager;
@@ -32,6 +34,7 @@ export async function generateImageWithOuImage(params: {
 }): Promise<GeneratedMedia> {
   let effectivePrompt = params.prompt.trim();
   let translatedPrompt: string | undefined;
+  const label = params.displayName ?? 'ouGPT Image 1';
 
   if (params.signal?.aborted) {
     throw new DOMException('Генерация изображения остановлена.', 'AbortError');
@@ -103,12 +106,13 @@ export async function generateImageWithOuImage(params: {
           if (settled) return;
           settled = true;
           params.signal?.removeEventListener('abort', onAbort);
-          reject(new Error(err.message || 'Сбой рабочего потока ouGPT Image 1'));
+          reject(new Error(err.message || `Сбой рабочего потока ${label}`));
         };
 
         const req: ImageWorkerRequest = {
           type: 'generate',
           prompt: effectivePrompt,
+          imageModelId: params.imageModelId,
         };
         worker.postMessage(req);
       }),
@@ -122,6 +126,6 @@ export async function generateImageWithOuImage(params: {
     filename: `ougpt-image-${Date.now()}.png`,
     prompt: params.prompt.trim(),
     translatedPrompt,
-    engineLabel: 'ouGPT Image 1',
+    engineLabel: label,
   };
 }

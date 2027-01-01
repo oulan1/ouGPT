@@ -6,6 +6,8 @@ export async function describeImagesWithVision(params: {
   items: Array<{ id: string; blob: Blob }>;
   question: string;
   deviceKind: DeviceKind;
+  visionModelId?: string;
+  hasShaderF16?: boolean;
   vram: VramSwapManager;
   onStatus: (text: string) => void;
   signal?: AbortSignal;
@@ -65,6 +67,8 @@ export async function describeImagesWithVision(params: {
           items: params.items.map((it) => ({ id: it.id, imageBlob: it.blob })),
           userQuestion: params.question,
           deviceKind: params.deviceKind,
+          visionModelId: params.visionModelId,
+          hasShaderF16: params.hasShaderF16,
         };
         worker.postMessage(req);
       }),

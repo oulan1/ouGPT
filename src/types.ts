@@ -7,7 +7,10 @@ export interface TextModelVariant {
   id: string; // WebLLM model_id (internal)
   profileId: ModelProfileId;
   displayName: 'ouGPT 1 Mini' | 'ouGPT 1' | 'ouGPT 1 Pro';
-  family: 'qwen2' | 'qwen3';
+  optionLabel: string;
+  shortHint: string;
+  defaultForProfile?: boolean;
+  family: 'qwen2' | 'qwen3' | 'qwen3_5';
   quant: 'q4f16_1' | 'q4f32_1';
   requiresF16: boolean;
   supportsNativeThinking: boolean;
@@ -20,11 +23,85 @@ export interface TextModelVariant {
   overrides?: {
     context_window_size?: number;
     prefill_chunk_size?: number;
+    max_history_size?: number;
     conv_config?: {
       stop_token_ids?: number[];
       stop_str?: string[];
     };
   };
+}
+
+export type VisionModelKind = 'smolvlm' | 'qwen2_5_vl' | 'qwen3_vl' | 'qwen3_5_vl' | 'gemma3';
+
+export interface VisionModelSpec {
+  id: string;
+  displayName: string;
+  shortHint: string;
+  repoId: string;
+  approxBytesF16: number;
+  approxBytesF32: number;
+  f16Dtype: 'q4f16';
+  f32Dtype: 'q4';
+  kind: VisionModelKind;
+  deviceTarget: 'mobile' | 'desktop' | 'all';
+  defaultFor?: DeviceKind;
+  disableThinking?: boolean;
+  maxEdgePx: number;
+  singleShardWarning?: string;
+}
+
+export interface ImageModelSpec {
+  id: string;
+  displayName: string;
+  shortHint: string;
+  repoId: string;
+  cacheName: string;
+  approxBytes: number;
+  isDefault?: boolean;
+  files: {
+    textEncoder: string;
+    unet: string;
+    vaeDecoder: string;
+    vocab: string;
+    merges: string;
+  };
+  hiddenDim: number;
+  vaeScalingFactor: number;
+  sigma: number;
+  timestep: number;
+  size: number;
+  unetMatchKey?: string;
+}
+
+export type MusicDtypeConfig =
+  | 'q4f16'
+  | 'q4'
+  | {
+      text_encoder: 'q4f16' | 'q4';
+      decoder_model_merged: 'q4f16' | 'q4';
+      encodec_decode: 'q4f16' | 'q4';
+    };
+
+export interface MusicModelSpec {
+  id: string;
+  displayName: string;
+  shortHint: string;
+  repoId: string;
+  approxBytesF16: number;
+  approxBytesF32: number;
+  dtypeF16: MusicDtypeConfig;
+  dtypeF32: MusicDtypeConfig;
+  isDefault?: boolean;
+}
+
+export interface ModuleModelDefaults {
+  miniVariantId: string;
+  standardVariantId: string;
+  proVariantId: string;
+  visionModelId: string;
+  imageModelId: string;
+  musicModelId: string;
+  musicMode: MusicEngineMode;
 }
 
 export interface HardwareProfile {
@@ -66,6 +143,7 @@ export interface AppSettings {
   reasoningLevel: ReasoningLevel;
   sidebarCollapsed: boolean;
   webSearchEnabled: boolean;
+  modelDefaults?: Partial<ModuleModelDefaults>;
 }
 
 export interface Attachment {
@@ -94,7 +172,7 @@ export interface GeneratedMedia {
   filename: string;
   prompt: string;
   translatedPrompt?: string;
-  engineLabel: 'ouGPT Image 1' | 'ouGPT 1' | 'ouGPT Music 1';
+  engineLabel: 'ouGPT Image 1' | 'ouGPT Image 1 Turbo' | 'ouGPT 1' | 'ouGPT Music 1';
   durationSec?: number;
   bpm?: number;
   url?: string; // transient runtime object URL
@@ -110,6 +188,9 @@ export interface ChatMessage {
   thinkingMs?: number;
   createdAt: number;
   modelName?: string;
+  isMaxMode?: boolean;
+  stopReason?: 'stop' | 'length' | 'repetition';
+  visionNotes?: Array<{ name: string; text: string }>;
   attachments?: Array<{
     id: string;
     name: string;

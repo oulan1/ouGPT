@@ -1,5 +1,5 @@
 import { deleteModelAllInfoInCache, hasModelInCache } from '@mlc-ai/web-llm';
-import { MODULE_MODELS, TEXT_VARIANTS } from '../config/models';
+import { IMAGE_MODELS, MUSIC_MODELS, TEXT_VARIANTS, VISION_MODELS } from '../config/models';
 import type { InstalledModuleInfo } from '../types';
 import { buildWebLLMAppConfig } from './llm-engine';
 import { deleteDatabaseCompletely } from './storage';
@@ -36,14 +36,14 @@ export async function isTextVariantCached(variantId: string): Promise<boolean> {
   }
 }
 
-async function detectImageCache(): Promise<boolean> {
+async function detectImageCache(cacheName: string, unetMatchKey: string): Promise<boolean> {
   if (typeof caches === 'undefined') return false;
   try {
     const names = await caches.keys();
-    if (!names.includes(MODULE_MODELS.image.cacheName)) return false;
-    const cache = await caches.open(MODULE_MODELS.image.cacheName);
+    if (!names.includes(cacheName)) return false;
+    const cache = await caches.open(cacheName);
     const keys = await cache.keys();
-    return keys.some((k) => k.url.includes('unet.onnx'));
+    return keys.some((k) => k.url.includes(unetMatchKey));
   } catch {
     return false;
   }
@@ -75,8 +75,7 @@ export async function getStorageSummary(): Promise<StorageSummary> {
     if (cached) {
       installedModules.push({
         id: variant.id,
-        displayName:
-          variant.quant === 'q4f32_1' ? `${variant.displayName} (f32)` : variant.displayName,
+        displayName: variant.optionLabel,
         kind: 'llm',
         approxBytes: variant.weightsBytes,
         cacheNames: ['webllm/model', 'webllm/config', 'webllm/wasm'],
@@ -84,41 +83,40 @@ export async function getStorageSummary(): Promise<StorageSummary> {
     }
   }
 
-  if (await detectTransformersRepoCached(MODULE_MODELS.vision.mobile.repoId)) {
-    installedModules.push({
-      id: 'vision-mobile',
-      displayName: 'ouGPT Vision 1 (мобильный)',
-      kind: 'vision',
-      approxBytes: MODULE_MODELS.vision.mobile.approxBytes,
-      cacheNames: ['transformers-cache'],
-    });
+  for (const vm of VISION_MODELS) {
+    if (await detectTransformersRepoCached(vm.repoId)) {
+      installedModules.push({
+        id: vm.id,
+        displayName: vm.displayName,
+        kind: 'vision',
+        approxBytes: vm.approxBytesF16,
+        cacheNames: ['transformers-cache'],
+      });
+    }
   }
-  if (await detectTransformersRepoCached(MODULE_MODELS.vision.desktop.repoId)) {
-    installedModules.push({
-      id: 'vision-desktop',
-      displayName: 'ouGPT Vision 1 (ПК)',
-      kind: 'vision',
-      approxBytes: MODULE_MODELS.vision.desktop.approxBytes,
-      cacheNames: ['transformers-cache'],
-    });
+
+  for (const im of IMAGE_MODELS) {
+    if (await detectImageCache(im.cacheName, im.unetMatchKey ?? 'unet')) {
+      installedModules.push({
+        id: im.id,
+        displayName: im.displayName,
+        kind: 'image',
+        approxBytes: im.approxBytes,
+        cacheNames: [im.cacheName],
+      });
+    }
   }
-  if (await detectImageCache()) {
-    installedModules.push({
-      id: 'image-sdxs',
-      displayName: 'ouGPT Image 1',
-      kind: 'image',
-      approxBytes: MODULE_MODELS.image.approxBytes,
-      cacheNames: [MODULE_MODELS.image.cacheName],
-    });
-  }
-  if (await detectTransformersRepoCached(MODULE_MODELS.music.repoId)) {
-    installedModules.push({
-      id: 'music-neural',
-      displayName: 'ouGPT Music 1',
-      kind: 'music',
-      approxBytes: MODULE_MODELS.music.approxBytes,
-      cacheNames: ['transformers-cache'],
-    });
+
+  for (const mm of MUSIC_MODELS) {
+    if (await detectTransformersRepoCached(mm.repoId)) {
+      installedModules.push({
+        id: mm.id,
+        displayName: mm.displayName,
+        kind: 'music',
+        approxBytes: mm.approxBytesF16,
+        cacheNames: ['transformers-cache'],
+      });
+    }
   }
 
   return { usageBytes, quotaBytes, cacheNames, installedModules };

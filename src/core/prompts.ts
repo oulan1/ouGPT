@@ -21,13 +21,17 @@ export const REASONING_INSTRUCTIONS: Record<ReasoningLevel, string> = {
     'Режим Infinity: проведи тщательный многошаговый анализ внутри тегов <think>...</think>: разбери задачу с нескольких сторон, сформулируй гипотезы, выполни самопроверку, найди скрытые краевые случаи и ошибки, затем после </think> дай максимально точный, выверенный и полный ответ.',
 };
 
+export const OU_MAX_INSTRUCTION =
+  'Режим ouGPT Max: активирован максимальный контур анализа (ouGPT 1 Pro × Infinity). Внутри <think>...</think> составь план решения, пошагово проверь архитектуру, граничные случаи, корректность синтаксиса/типов и возможные баги. После </think> выдай цельный, полностью завершённый ответ без пропусков и обрывов.';
+
 export function buildSystemPrompt(
   reasoningLevel: ReasoningLevel,
   customInstructions: string,
   extraContext?: string,
+  isMaxMode = false,
 ): string {
   const parts: string[] = [BASE_SYSTEM_PROMPT];
-  const thinkPrompt = REASONING_INSTRUCTIONS[reasoningLevel];
+  const thinkPrompt = isMaxMode ? OU_MAX_INSTRUCTION : REASONING_INSTRUCTIONS[reasoningLevel];
   if (thinkPrompt) {
     parts.push(thinkPrompt);
   }

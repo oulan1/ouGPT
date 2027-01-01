@@ -142,4 +142,19 @@ export const icons = {
 
   expand: (size = 16) =>
     `<svg ${attrs(size)}><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>`,
+
+  fusionBolt: (size = 15) =>
+    `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13H11l-1 9 9.5-11H13l0-9Z" fill="currentColor" fill-opacity="0.22"/></svg>`,
+
+  fusionPair: (size = 20) =>
+    `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 3 3.5 11.5h4.2L6.8 18l6-8.5H8.6L9.5 3Z" fill="currentColor" fill-opacity="0.18"/><path d="M16.5 6 12.2 12.5h3.1l-.7 5.5 5.9-7h-3.6L16.5 6Z" fill="currentColor" fill-opacity="0.3"/></svg>`,
+
+  fusionMergeY: (size = 20) =>
+    `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5c3.5 0 6 3 7 7"/><path d="M5 19c3.5 0 6-3 7-7"/><path d="M12 12h7"/><circle cx="19.5" cy="12" r="1.8" fill="currentColor"/></svg>`,
+
+  reset: (size = 16) =>
+    `<svg ${attrs(size)}><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>`,
+
+  eye: (size = 14) =>
+    `<svg ${attrs(size)}><path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12Z"/><circle cx="12" cy="12" r="2.8"/></svg>`,
 };

@@ -1,9 +1,9 @@
-import { ORDERED_PROFILES, REASONING_META, resolveVariantForProfile } from '../config/models';
 import { FILE_ACCEPT_ATTR } from '../core/files';
 import { escapeHtml, formatBytes } from '../core/format';
 import { isSpeechSupported, VoiceInputController } from '../core/speech';
 import type { AppState } from '../core/state';
 import type { Attachment, ModelProfileId, ReasoningLevel } from '../types';
+import { FusionWidget } from './fusion-widget';
 import { icons } from './icons';
 import { showToast } from './toast';
 
@@ -13,6 +13,7 @@ export interface ComposerCallbacks {
   onSelectProfile: (profileId: ModelProfileId) => void;
   onInstallProfile: (profileId: ModelProfileId) => void;
   onSelectReasoning: (level: ReasoningLevel) => void;
+  onResetFusion: () => void;
   onLockedInfinityClick: () => void;
   onToggleWebSearch: () => void;
   onFilesSelected: (files: FileList) => Promise<void>;
@@ -27,10 +28,7 @@ export class ComposerView {
   private micBtn: HTMLButtonElement;
   private plusBtn: HTMLButtonElement;
   private plusMenu: HTMLElement;
-  private modelBtn: HTMLButtonElement;
-  private modelMenu: HTMLElement;
-  private reasonBtn: HTMLButtonElement;
-  private reasonMenu: HTMLElement;
+  private fusion: FusionWidget;
   private attachStrip: HTMLElement;
   private statusBar: HTMLElement;
   private fileInput: HTMLInputElement;
@@ -38,15 +36,19 @@ export class ComposerView {
 
   private attachments: Attachment[] = [];
   private plusOpen = false;
-  private modelOpen = false;
-  private reasonOpen = false;
   private lastState: AppState | null = null;
   private lastAttachKey = '';
   private lastToolsKey = '';
-  private lastReasonKey = '';
-  private lastModelStructureKey = '';
 
   constructor(private readonly cb: ComposerCallbacks) {
+    this.fusion = new FusionWidget({
+      onSelectProfile: (pid) => this.cb.onSelectProfile(pid),
+      onInstallProfile: (pid) => this.cb.onInstallProfile(pid),
+      onSelectReasoning: (lvl) => this.cb.onSelectReasoning(lvl),
+      onResetDefault: () => this.cb.onResetFusion(),
+      onOpenSettingsSubscription: () => this.cb.onLockedInfinityClick(),
+    });
+
     this.element = document.createElement('div');
     this.element.className = 'composer-wrap';
     this.element.innerHTML = `
@@ -62,25 +64,10 @@ export class ComposerView {
               </button>
               <div class="popover-menu tools-menu" hidden></div>
             </div>
-
-            <div class="popover-anchor">
-              <button type="button" class="pill-select-btn model-select-btn" aria-label="Выбор модели">
-                <span class="model-btn-label">ouGPT 1</span>
-                ${icons.chevronDown(14)}
-              </button>
-              <div class="popover-menu model-menu" hidden></div>
-            </div>
+            <div class="fusion-slot"></div>
           </div>
 
           <div class="composer-right">
-            <div class="popover-anchor">
-              <button type="button" class="pill-select-btn reason-select-btn" aria-label="Уровень размышления">
-                <span class="reason-btn-label">Выкл</span>
-                ${icons.chevronDown(14)}
-              </button>
-              <div class="popover-menu reason-menu" hidden></div>
-            </div>
-
             <button type="button" class="icon-btn mic-btn" aria-label="Голосовой ввод" title="Голосовой ввод">
               ${icons.mic(18)}
             </button>
@@ -94,15 +81,13 @@ export class ComposerView {
       </div>
     `;
 
+    this.element.querySelector('.fusion-slot')!.replaceWith(this.fusion.element);
+
     this.textarea = this.element.querySelector('.composer-input') as HTMLTextAreaElement;
     this.sendBtn = this.element.querySelector('.send-btn') as HTMLButtonElement;
     this.micBtn = this.element.querySelector('.mic-btn') as HTMLButtonElement;
     this.plusBtn = this.element.querySelector('.composer-plus-btn') as HTMLButtonElement;
     this.plusMenu = this.element.querySelector('.tools-menu') as HTMLElement;
-    this.modelBtn = this.element.querySelector('.model-select-btn') as HTMLButtonElement;
-    this.modelMenu = this.element.querySelector('.model-menu') as HTMLElement;
-    this.reasonBtn = this.element.querySelector('.reason-select-btn') as HTMLButtonElement;
-    this.reasonMenu = this.element.querySelector('.reason-menu') as HTMLElement;
     this.attachStrip = this.element.querySelector('.attachment-strip') as HTMLElement;
     this.statusBar = this.element.querySelector('.composer-status-bar') as HTMLElement;
     this.fileInput = this.element.querySelector('.composer-file-input') as HTMLInputElement;
@@ -125,15 +110,15 @@ export class ComposerView {
 
     this.plusBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      this.toggleMenu('plus');
+      this.fusion.close();
+      this.togglePlus();
     });
-    this.modelBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.toggleMenu('model');
-    });
-    this.reasonBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.toggleMenu('reason');
+
+    this.fusion.element.querySelector('.fusion-trigger-btn')?.addEventListener('click', () => {
+      this.plusOpen = false;
+      this.plusMenu.hidden = true;
+      this.plusBtn.classList.remove('is-open');
+      this.plusBtn.innerHTML = icons.plus(20);
     });
 
     this.fileInput.addEventListener('change', async () => {
@@ -162,33 +147,6 @@ export class ComposerView {
       else if (tool === 'search') this.cb.onToggleWebSearch();
       else if (tool === 'image') this.cb.onOpenImageTool();
       else if (tool === 'music') this.cb.onOpenMusicTool();
-    });
-
-    this.modelMenu.addEventListener('click', (e) => {
-      const target = e.target as HTMLElement;
-      const installBtn = target.closest<HTMLButtonElement>('[data-install-profile]');
-      if (installBtn) {
-        e.stopPropagation();
-        if (installBtn.disabled) return;
-        this.cb.onInstallProfile(installBtn.dataset.installProfile as ModelProfileId);
-        return;
-      }
-      const row = target.closest<HTMLElement>('[data-select-profile]');
-      if (!row || row.classList.contains('is-disabled')) return;
-      this.cb.onSelectProfile(row.dataset.selectProfile as ModelProfileId);
-      this.closeAllMenus();
-    });
-
-    this.reasonMenu.addEventListener('click', (e) => {
-      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-reason]');
-      if (!btn) return;
-      const level = btn.dataset.reason as ReasoningLevel;
-      this.closeAllMenus();
-      if (level === 'infinity' && this.lastState?.subscription.plan !== 'infinity') {
-        this.cb.onLockedInfinityClick();
-        return;
-      }
-      this.cb.onSelectReasoning(level);
     });
 
     this.micBtn.addEventListener('click', () => {
@@ -232,29 +190,19 @@ export class ComposerView {
     });
   }
 
-  private toggleMenu(kind: 'plus' | 'model' | 'reason'): void {
-    const nextPlus = kind === 'plus' ? !this.plusOpen : false;
-    const nextModel = kind === 'model' ? !this.modelOpen : false;
-    const nextReason = kind === 'reason' ? !this.reasonOpen : false;
-    this.plusOpen = nextPlus;
-    this.modelOpen = nextModel;
-    this.reasonOpen = nextReason;
+  private togglePlus(): void {
+    this.plusOpen = !this.plusOpen;
     this.plusMenu.hidden = !this.plusOpen;
-    this.modelMenu.hidden = !this.modelOpen;
-    this.reasonMenu.hidden = !this.reasonOpen;
     this.plusBtn.classList.toggle('is-open', this.plusOpen);
     this.plusBtn.innerHTML = this.plusOpen ? icons.close(20) : icons.plus(20);
   }
 
   private closeAllMenus(): void {
     this.plusOpen = false;
-    this.modelOpen = false;
-    this.reasonOpen = false;
     this.plusMenu.hidden = true;
-    this.modelMenu.hidden = true;
-    this.reasonMenu.hidden = true;
     this.plusBtn.classList.remove('is-open');
     this.plusBtn.innerHTML = icons.plus(20);
+    this.fusion.close();
   }
 
   private autoResize(): void {
@@ -368,159 +316,9 @@ export class ComposerView {
     `;
   }
 
-  private renderModelMenu(state: AppState): void {
-    const { hardware, settings, cachedVariantIds, modelDownloads, online } = state;
-    const structureKey = ORDERED_PROFILES.map(({ profileId }) => {
-      const resolved = resolveVariantForProfile(profileId, hardware.hasShaderF16);
-      const dl = modelDownloads[resolved.variant.id];
-      const status = dl?.status ?? 'idle';
-      return [
-        profileId,
-        resolved.enabled ? 1 : 0,
-        settings.selectedProfile === profileId ? 1 : 0,
-        hardware.recommendedProfile === profileId ? 1 : 0,
-        cachedVariantIds.has(resolved.variant.id) ? 1 : 0,
-        status,
-        online ? 1 : 0,
-        hardware.hasWebGPU ? 1 : 0,
-      ].join(':');
-    }).join('|');
-
-    if (structureKey === this.lastModelStructureKey) {
-      // Patch downloading progress bars in place so CSS width transitions glide smoothly.
-      for (const { profileId } of ORDERED_PROFILES) {
-        const resolved = resolveVariantForProfile(profileId, hardware.hasShaderF16);
-        const dl = modelDownloads[resolved.variant.id];
-        if (dl?.status !== 'downloading') continue;
-        const row = this.modelMenu.querySelector<HTMLElement>(`[data-select-profile="${profileId}"]`);
-        if (!row) continue;
-        const pct = Math.max(0, Math.min(100, Math.round(dl.progress)));
-        const fill = row.querySelector<HTMLElement>('.model-progress-fill');
-        const pctEl = row.querySelector<HTMLElement>('.model-progress-pct');
-        const metaEl = row.querySelector<HTMLElement>('.model-row-meta');
-        if (fill) fill.style.width = `${pct}%`;
-        if (pctEl) pctEl.textContent = `${pct}%`;
-        if (metaEl && dl.text) metaEl.textContent = dl.text;
-      }
-      return;
-    }
-    this.lastModelStructureKey = structureKey;
-
-    const rows = ORDERED_PROFILES.map(({ profileId, displayName }) => {
-      const resolved = resolveVariantForProfile(profileId, hardware.hasShaderF16);
-      const { variant, enabled, disabledReason } = resolved;
-      const isSelected = settings.selectedProfile === profileId;
-      const isRecommended = hardware.recommendedProfile === profileId;
-      const isCached = cachedVariantIds.has(variant.id);
-      const dl = modelDownloads[variant.id];
-      const isDownloading = dl?.status === 'downloading';
-      const isCompleting = dl?.status === 'completing';
-      const disableRow = !hardware.hasWebGPU || !enabled;
-
-      const sizeNote =
-        variant.quant === 'q4f32_1'
-          ? `${formatBytes(variant.weightsBytes)} · f32 (~${variant.vramGB.toFixed(2)} GiB VRAM)`
-          : `${formatBytes(variant.weightsBytes)} · ~${variant.vramGB.toFixed(2)} GiB VRAM`;
-
-      let actionHtml = '';
-      if (isDownloading) {
-        const pct = Math.max(0, Math.min(100, Math.round(dl.progress)));
-        actionHtml = `
-          <div class="model-progress-box">
-            <div class="model-progress-track">
-              <div class="model-progress-fill" style="width:${pct}%"></div>
-            </div>
-            <span class="model-progress-pct mono">${pct}%</span>
-          </div>
-        `;
-      } else if (isCompleting) {
-        actionHtml = `
-          <div class="model-complete-badge">
-            ${icons.check(14)}
-            <span>Готово</span>
-          </div>
-        `;
-      } else if (!isCached && enabled && hardware.hasWebGPU) {
-        const offlineBlock = !online;
-        actionHtml = `
-          <button type="button" class="model-install-btn ${offlineBlock ? 'is-disabled' : ''}" data-install-profile="${profileId}" ${offlineBlock ? 'disabled title="Нужен интернет для скачивания модели"' : ''}>
-            ${icons.download(13)}
-            <span>Установить</span>
-          </button>
-        `;
-      }
-      // When already installed (`isCached && !isDownloading && !isCompleting`), leave clean empty space on the right!
-
-      const rowTitle = !hardware.hasWebGPU
-        ? 'WebGPU не обнаружен'
-        : disabledReason ?? (variant.quant === 'q4f32_1' ? 'Совместимый режим без shader-f16. На слабых телефонах может не хватить ~4.33 GiB VRAM.' : variant.description);
-
-      return `
-        <div class="model-row ${isSelected ? 'is-selected' : ''} ${disableRow ? 'is-disabled' : ''} ${isCompleting ? 'is-completing' : ''}" data-select-profile="${profileId}" title="${escapeHtml(rowTitle)}">
-          <div class="model-row-info">
-            <div class="model-row-title-line">
-              <span class="model-row-name">${escapeHtml(displayName)}</span>
-              ${isRecommended ? '<span class="rec-badge">Рекомендуется</span>' : ''}
-            </div>
-            <div class="model-row-meta">${
-              isDownloading && dl.text
-                ? escapeHtml(dl.text)
-                : disableRow && disabledReason
-                  ? escapeHtml(disabledReason)
-                  : escapeHtml(sizeNote)
-            }</div>
-          </div>
-          <div class="model-row-right">${actionHtml}</div>
-        </div>
-      `;
-    }).join('');
-
-    this.modelMenu.innerHTML = rows;
-  }
-
-  private renderReasonMenu(state: AppState): void {
-    const isInfUnlocked = state.subscription.plan === 'infinity';
-    const key = `${isInfUnlocked ? 1 : 0}|${state.settings.reasoningLevel}`;
-    if (key === this.lastReasonKey) return;
-    this.lastReasonKey = key;
-    const order: ReasoningLevel[] = ['off', 'medium', 'high', 'infinity'];
-    this.reasonMenu.innerHTML = order
-      .map((level) => {
-        const meta = REASONING_META[level];
-        const locked = level === 'infinity' && !isInfUnlocked;
-        const active = state.settings.reasoningLevel === level;
-        return `
-          <button type="button" class="menu-item reason-item ${active ? 'is-active' : ''} ${locked ? 'is-locked' : ''}" data-reason="${level}">
-            <span class="menu-item-icon">${
-              level === 'infinity'
-                ? locked
-                  ? icons.lock(15)
-                  : icons.infinity(16)
-                : level === 'off'
-                  ? icons.close(14)
-                  : icons.brain(15)
-            }</span>
-            <span class="reason-item-text">
-              <span class="reason-item-title">${escapeHtml(meta.label)}</span>
-              <span class="reason-item-hint">${escapeHtml(locked ? 'Требуется подписка Infinity' : meta.shortHint)}</span>
-            </span>
-            ${active && !locked ? `<span class="menu-item-check">${icons.check(14)}</span>` : ''}
-          </button>
-        `;
-      })
-      .join('');
-  }
-
   render(state: AppState): void {
     this.lastState = state;
-    const selectedMeta = ORDERED_PROFILES.find((p) => p.profileId === state.settings.selectedProfile);
-    const modelLabel = this.modelBtn.querySelector('.model-btn-label') as HTMLElement;
-    modelLabel.textContent = selectedMeta?.displayName ?? 'ouGPT 1';
-
-    const reasonLabel = this.reasonBtn.querySelector('.reason-btn-label') as HTMLElement;
-    const curReason = REASONING_META[state.settings.reasoningLevel];
-    reasonLabel.textContent = curReason.label;
-    this.reasonBtn.classList.toggle('is-infinity', state.settings.reasoningLevel === 'infinity');
+    this.fusion.render(state);
 
     // Mic offline / unsupported state
     const micSupported = isSpeechSupported();
@@ -562,7 +360,5 @@ export class ComposerView {
 
     this.renderAttachments();
     this.renderToolsMenu(state);
-    this.renderModelMenu(state);
-    this.renderReasonMenu(state);
   }
 }

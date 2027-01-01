@@ -1,8 +1,20 @@
-import { REASONING_META, resolveVariantForProfile, TEXT_VARIANTS } from '../config/models';
+import {
+  getImageSpec,
+  getMusicApproxBytes,
+  getMusicSpec,
+  getPreferredVariantIdForProfile,
+  getVisionSpec,
+  IMAGE_MODELS,
+  MUSIC_MODELS,
+  REASONING_META,
+  resolveVariantForProfile,
+  TEXT_VARIANTS,
+} from '../config/models';
 import { isTextVariantCached } from '../core/cache-manager';
 import { buildSlidingContext, estimateTokens, fitExtraContextToBudget, truncateToTokenBudget } from '../core/context';
 import { formatAttachmentsForPrompt, processUploadedFile } from '../core/files';
-import { createId, formatBytes } from '../core/format';
+import { createId, escapeHtml, formatBytes } from '../core/format';
+import { isOuMaxCombo } from '../core/fusion-state';
 import { generateImageWithOuImage } from '../core/image-client';
 import { LocalLLMEngine } from '../core/llm-engine';
 import { generateMusicWithNeural, generateMusicWithSynth } from '../core/music-client';
@@ -32,7 +44,7 @@ import { ChatView } from './chat-view';
 import { ComposerView } from './composer';
 import { icons } from './icons';
 import { confirmDialog, openModal, promptDialog } from './modal';
-import { openSettingsModal } from './settings-modal';
+import { openSettingsModal, type SettingsTabId } from './settings-modal';
 import { SidebarView } from './sidebar';
 import { showToast } from './toast';
 
@@ -67,6 +79,8 @@ export class AppShell {
 
     this.chatView = new ChatView({
       onQuickPrompt: (text) => this.composer.setDraftText(text),
+      onContinueMessage: (msgId) => void this.continueFromMessage(msgId),
+      onRetryMessage: (msgId) => void this.retryFromMessage(msgId),
     });
 
     this.composer = new ComposerView({
@@ -75,9 +89,10 @@ export class AppShell {
       onSelectProfile: (pid) => void this.selectProfile(pid),
       onInstallProfile: (pid) => void this.installProfile(pid),
       onSelectReasoning: (lvl) => void this.selectReasoning(lvl),
+      onResetFusion: () => void this.resetFusionDefaults(),
       onLockedInfinityClick: () => {
         showToast('Уровень Infinity требует активации ключа по Device ID.', 'info');
-        this.openSettings();
+        this.openSettings('subscription');
       },
       onToggleWebSearch: () => void this.toggleWebSearch(),
       onFilesSelected: (files) => this.handleFilesSelected(files),
@@ -153,9 +168,10 @@ export class AppShell {
     this.store.update({ settings: next });
   }
 
-  private openSettings(): void {
+  private openSettings(initialTab: SettingsTabId = 'profile'): void {
     openSettingsModal({
       store: this.store,
+      initialTab,
       onUnloadLlm: async () => {
         await this.llm.unload();
         this.store.update({ loadedVariantId: null });
@@ -262,7 +278,8 @@ export class AppShell {
 
   private async selectProfile(profileId: ModelProfileId): Promise<void> {
     const st = this.store.get();
-    const resolved = resolveVariantForProfile(profileId, st.hardware.hasShaderF16);
+    const pref = getPreferredVariantIdForProfile(profileId, st.settings);
+    const resolved = resolveVariantForProfile(profileId, st.hardware.hasShaderF16, pref);
     if (!resolved.enabled) {
       showToast(resolved.disabledReason ?? 'Профиль недоступен на этом устройстве.', 'warning');
       return;
@@ -281,6 +298,49 @@ export class AppShell {
     const nextSettings = { ...st.settings, reasoningLevel: level };
     await saveSettings(nextSettings);
     this.store.update({ settings: nextSettings });
+  }
+
+  private async resetFusionDefaults(): Promise<void> {
+    const st = this.store.get();
+    const targetProfile: ModelProfileId = resolveVariantForProfile(
+      'standard',
+      st.hardware.hasShaderF16,
+      getPreferredVariantIdForProfile('standard', st.settings),
+    ).enabled
+      ? 'standard'
+      : (st.hardware.recommendedProfile ?? 'standard');
+    const nextSettings = {
+      ...st.settings,
+      selectedProfile: targetProfile,
+      reasoningLevel: 'off' as ReasoningLevel,
+    };
+    await saveSettings(nextSettings);
+    this.store.update({ settings: nextSettings });
+  }
+
+  private async continueFromMessage(msgId: string): Promise<void> {
+    const st = this.store.get();
+    if (st.isGenerating) return;
+    const msg = st.messages.find((m) => m.id === msgId && m.role === 'assistant');
+    if (!msg) return;
+    const tail = msg.content.slice(-140).trim();
+    const prompt = tail
+      ? `Продолжи предыдущий ответ ровно с места обрыва, без повторения уже написанного. Последний фрагмент:\n${tail}`
+      : 'Продолжи предыдущий ответ и доведи его до конца без повторов.';
+    await this.handleSend(prompt, []);
+  }
+
+  private async retryFromMessage(msgId: string): Promise<void> {
+    const st = this.store.get();
+    if (st.isGenerating) return;
+    const idx = st.messages.findIndex((m) => m.id === msgId);
+    if (idx <= 0) return;
+    for (let i = idx - 1; i >= 0; i--) {
+      if (st.messages[i].role === 'user') {
+        await this.handleSend(st.messages[i].content, []);
+        return;
+      }
+    }
   }
 
   private async toggleWebSearch(): Promise<void> {
@@ -311,9 +371,11 @@ export class AppShell {
       showToast('WebGPU не найден в этом браузере.', 'error');
       return false;
     }
+    const pref = getPreferredVariantIdForProfile(profileId, st.settings);
     const { variant, enabled, disabledReason } = resolveVariantForProfile(
       profileId,
       st.hardware.hasShaderF16,
+      pref,
     );
     if (!enabled) {
       showToast(disabledReason ?? 'Модель недоступна.', 'warning');
@@ -392,9 +454,11 @@ export class AppShell {
       showToast('WebGPU не поддерживается в этом браузере.', 'error');
       return null;
     }
+    const pref = getPreferredVariantIdForProfile(st.settings.selectedProfile, st.settings);
     const { variant, enabled, disabledReason } = resolveVariantForProfile(
       st.settings.selectedProfile,
       st.hardware.hasShaderF16,
+      pref,
     );
     if (!enabled) {
       showToast(disabledReason ?? 'Выбранный профиль недоступен.', 'warning');
@@ -474,41 +538,103 @@ export class AppShell {
       const isFirstExchange = prevMessages.length === 0;
 
       // 1. If images are attached, run ouGPT Vision 1 in a single batched VRAM swap.
+      // CRITICAL: If Vision fails, DO NOT fall through and ask the text LLM blind!
       const processedAtts = [...attachments];
       const imageAtts = processedAtts.filter((a) => a.kind === 'image' && a.imageBlob);
+      const visionSpec = getVisionSpec(st.hardware.deviceKind, st.settings.modelDefaults?.visionModelId);
+      const visionNotes: Array<{ name: string; text: string }> = [];
       if (imageAtts.length > 0) {
         if (!st.hardware.hasWebGPU) {
           showToast('Для анализа изображений нужен WebGPU.', 'warning');
-        } else {
-          try {
-            await this.waitForBackgroundIdle(signal);
-            if (signal.aborted) return;
-            this.store.update({
-              moduleBusyText:
-                imageAtts.length > 1
-                  ? `ouGPT Vision 1 анализирует ${imageAtts.length} изображений…`
-                  : `ouGPT Vision 1 анализирует «${imageAtts[0].name}»…`,
-            });
-            const descriptions = await describeImagesWithVision({
-              items: imageAtts.map((img) => ({ id: img.id, blob: img.imageBlob! })),
-              question: userText,
-              deviceKind: st.hardware.deviceKind,
-              vram: this.vram,
-              signal,
-              onStatus: (text) => this.store.update({ moduleBusyText: text }),
-            });
-            for (const img of imageAtts) {
-              if (descriptions[img.id]) {
-                img.visionDescription = descriptions[img.id];
-              }
-            }
-          } catch (err) {
-            if (!signal.aborted && !(err instanceof DOMException && err.name === 'AbortError')) {
-              showToast(`ouGPT Vision 1: ${err instanceof Error ? err.message : String(err)}`, 'error', 4800);
-            }
-          } finally {
-            this.store.update({ moduleBusyText: null });
+          const failMsg: ChatMessage = {
+            id: createId('msg'),
+            chatId: chat.id,
+            role: 'assistant',
+            content: '',
+            createdAt: Date.now() + 1,
+            modelName: visionSpec.displayName,
+            error: 'Для распознавания изображений требуется поддержка WebGPU в браузере.',
+          };
+          const userMsgOnly: ChatMessage = {
+            id: createId('msg'),
+            chatId: chat.id,
+            role: 'user',
+            content: userText,
+            createdAt: Date.now(),
+            attachments: processedAtts.map((a) => ({
+              id: a.id, name: a.name, mimeType: a.mimeType, size: a.size, kind: a.kind,
+              extractedText: a.extractedText, imageBlob: a.imageBlob,
+            })),
+          };
+          await saveMessage(userMsgOnly);
+          await saveMessage(failMsg);
+          if (this.store.get().activeChatId === chat.id) {
+            this.store.update({ messages: [...prevMessages, userMsgOnly, failMsg] });
           }
+          return;
+        }
+        try {
+          await this.waitForBackgroundIdle(signal);
+          if (signal.aborted) return;
+          this.store.update({
+            moduleBusyText:
+              imageAtts.length > 1
+                ? `${visionSpec.displayName} анализирует ${imageAtts.length} изображений…`
+                : `${visionSpec.displayName} анализирует «${imageAtts[0].name}»…`,
+          });
+          const descriptions = await describeImagesWithVision({
+            items: imageAtts.map((img) => ({ id: img.id, blob: img.imageBlob! })),
+            question: userText,
+            deviceKind: st.hardware.deviceKind,
+            visionModelId: visionSpec.id,
+            hasShaderF16: st.hardware.hasShaderF16,
+            vram: this.vram,
+            signal,
+            onStatus: (text) => this.store.update({ moduleBusyText: text }),
+          });
+          for (const img of imageAtts) {
+            if (descriptions[img.id]) {
+              img.visionDescription = descriptions[img.id];
+              visionNotes.push({ name: img.name, text: descriptions[img.id] });
+            }
+          }
+          if (visionNotes.length === 0) {
+            throw new Error(`${visionSpec.displayName} не смог сформировать описание изображения.`);
+          }
+        } catch (err) {
+          if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+            return;
+          }
+          const errText = err instanceof Error ? err.message : String(err);
+          showToast(`${visionSpec.displayName}: ${errText}`, 'error', 5200);
+          const userMsgOnly: ChatMessage = {
+            id: createId('msg'),
+            chatId: chat.id,
+            role: 'user',
+            content: userText,
+            createdAt: Date.now(),
+            attachments: processedAtts.map((a) => ({
+              id: a.id, name: a.name, mimeType: a.mimeType, size: a.size, kind: a.kind,
+              extractedText: a.extractedText, imageBlob: a.imageBlob,
+            })),
+          };
+          const failMsg: ChatMessage = {
+            id: createId('msg'),
+            chatId: chat.id,
+            role: 'assistant',
+            content: '',
+            createdAt: Date.now() + 1,
+            modelName: visionSpec.displayName,
+            error: `Не удалось распознать изображение (${visionSpec.displayName}): ${errText}. Вы можете выбрать другую модель зрения в Настройках → «Модели».`,
+          };
+          await saveMessage(userMsgOnly);
+          await saveMessage(failMsg);
+          if (this.store.get().activeChatId === chat.id) {
+            this.store.update({ messages: [...prevMessages, userMsgOnly, failMsg] });
+          }
+          return;
+        } finally {
+          this.store.update({ moduleBusyText: null });
         }
       }
       if (signal.aborted) return;
@@ -560,7 +686,17 @@ export class AppShell {
       if (signal.aborted) return;
 
       // 4. Create assistant placeholder message and start streaming
-      const reasoningLevel = this.store.get().settings.reasoningLevel;
+      const curState = this.store.get();
+      const reasoningLevel = curState.settings.reasoningLevel;
+      const isMaxMode = isOuMaxCombo({
+        profile: curState.settings.selectedProfile,
+        reasoning: reasoningLevel,
+        infinityUnlocked: curState.subscription.plan === 'infinity',
+      });
+      const baseModelLabel = isMaxMode ? 'ouGPT Max' : variant.displayName;
+      const modelBadge =
+        visionNotes.length > 0 ? `${visionSpec.displayName} → ${baseModelLabel}` : baseModelLabel;
+
       const assistantMsg: ChatMessage = {
         id: createId('msg'),
         chatId: chat.id,
@@ -568,8 +704,10 @@ export class AppShell {
         content: '',
         thinking: '',
         reasoningLevel,
+        isMaxMode,
+        visionNotes: visionNotes.length > 0 ? visionNotes : undefined,
         createdAt: Date.now() + 1,
-        modelName: variant.displayName,
+        modelName: modelBadge,
         sources,
       };
 
@@ -581,19 +719,21 @@ export class AppShell {
         });
       }
 
-      // Compute prompt budget strictly within the active variant's context window (never overflow WebLLM).
+      // Compute prompt budget dynamically from active variant's context window so code gets ample headroom.
       const reasonMeta = REASONING_META[reasoningLevel];
-      const desiredMaxTokens =
-        this.store.get().hardware.deviceKind === 'mobile'
-          ? reasonMeta.maxTokensMobile
-          : reasonMeta.maxTokensDesktop;
-      const minOutputReserve = Math.min(768, Math.floor(variant.contextWindowSize * 0.25));
-      const variantPromptCap = Math.max(512, variant.contextWindowSize - minOutputReserve);
-      const effectivePromptBudget = Math.min(this.store.get().hardware.contextBudgetTokens, variantPromptCap);
+      const isMobile = curState.hardware.deviceKind === 'mobile';
+      const desiredMaxTokens = isMobile ? reasonMeta.maxTokensMobile : reasonMeta.maxTokensDesktop;
+      const devicePromptCap = isMobile
+        ? Math.min(variant.contextWindowSize, 6144)
+        : variant.contextWindowSize;
+      const minOutputReserve = Math.min(desiredMaxTokens, Math.max(1024, Math.floor(devicePromptCap * 0.3)));
+      const effectivePromptBudget = Math.max(512, devicePromptCap - minOutputReserve);
 
       const baseSystemPrompt = buildSystemPrompt(
         reasoningLevel,
-        this.store.get().settings.customInstructions,
+        curState.settings.customInstructions,
+        undefined,
+        isMaxMode,
       );
       const fittedExtraContext = fitExtraContextToBudget({
         baseSystemPrompt,
@@ -603,8 +743,9 @@ export class AppShell {
       });
       const systemPrompt = buildSystemPrompt(
         reasoningLevel,
-        this.store.get().settings.customInstructions,
+        curState.settings.customInstructions,
         fittedExtraContext || undefined,
+        isMaxMode,
       );
 
       // Carry concise prior-turn attachment context so follow-up questions still know about uploaded files.
@@ -616,10 +757,10 @@ export class AppShell {
         const attNotes = m.attachments
           .map((att) => {
             if (att.kind === 'text' && att.extractedText) {
-              return `[Файл «${att.name}»: ${truncateToTokenBudget(att.extractedText, 320, '…')}]`;
+              return `[Файл «${att.name}»: ${truncateToTokenBudget(att.extractedText, 480, '…')}]`;
             }
             if (att.kind === 'image' && att.visionDescription) {
-              return `[Изображение «${att.name}»: ${truncateToTokenBudget(att.visionDescription, 220, '…')}]`;
+              return `[Изображение «${att.name}»: ${truncateToTokenBudget(att.visionDescription, 320, '…')}]`;
             }
             return '';
           })
@@ -660,10 +801,11 @@ export class AppShell {
           isThinking: false,
           hasThinkBlock: false,
           reasoningLevel,
-          statusText: `${variant.displayName} формирует ответ…`,
+          isMaxMode,
+          statusText: `${baseModelLabel} формирует ответ…`,
         });
 
-        lastAccumulated = await this.llm.streamChat({
+        const streamRes = await this.llm.streamChat({
           variant,
           messages: contextMessages,
           maxTokens: safeMaxTokens,
@@ -671,6 +813,7 @@ export class AppShell {
           enableThinking,
           signal,
           onChunk: (accumulatedRaw) => {
+            lastAccumulated = accumulatedRaw;
             const parsed = parseThinkStream(accumulatedRaw, suppressEmptyThink);
             if (parsed.hasThinkBlock && !parsed.isThinking && thinkEndAt === null) {
               thinkEndAt = Date.now();
@@ -683,12 +826,14 @@ export class AppShell {
                 isThinking: parsed.isThinking,
                 hasThinkBlock: parsed.hasThinkBlock,
                 reasoningLevel,
+                isMaxMode,
                 thinkingMs: thinkEndAt ? thinkEndAt - thinkStartAt : undefined,
               });
             }
           },
         });
 
+        lastAccumulated = streamRes.text;
         const finalParsed = parseThinkStream(lastAccumulated, suppressEmptyThink);
         assistantMsg.thinking = finalParsed.thinking || undefined;
         assistantMsg.content = finalParsed.content || '';
@@ -698,6 +843,18 @@ export class AppShell {
             ? Date.now() - thinkStartAt
             : undefined;
         assistantMsg.aborted = signal.aborted;
+        if (streamRes.repetitionStopped) {
+          assistantMsg.stopReason = 'repetition';
+          showToast(
+            `Обнаружен повтор (${streamRes.repetitionReason ?? 'цикл'}) — генерация остановлена.`,
+            'warning',
+            4500,
+          );
+        } else if (streamRes.finishReason === 'length') {
+          assistantMsg.stopReason = 'length';
+        } else {
+          assistantMsg.stopReason = 'stop';
+        }
       } catch (err) {
         const parsed = parseThinkStream(lastAccumulated, suppressEmptyThink);
         assistantMsg.thinking = parsed.thinking || undefined;
@@ -775,13 +932,27 @@ export class AppShell {
       showToast(st.hardware.imageDisabledReason ?? 'ouGPT Image 1 недоступен.', 'warning');
       return;
     }
+    let selectedImageId = getImageSpec(st.settings.modelDefaults?.imageModelId).id;
     const handle = openModal({
-      title: 'Создание изображений — ouGPT Image 1',
+      title: 'Создание изображений',
       subtitle: 'Локальная 1-шаговая генерация 512×512 в браузере (русские запросы переводятся автоматически)',
       size: 'md',
     });
     handle.body.innerHTML = `
       <form class="modal-form" id="img-gen-form">
+        <div class="music-mode-grid">
+          ${IMAGE_MODELS.map(
+            (im) => `
+            <button type="button" class="mode-card ${im.id === selectedImageId ? 'is-selected' : ''}" data-image-model="${escapeHtml(im.id)}">
+              <div class="mode-card-head">
+                ${icons.image(15)}
+                <strong>${escapeHtml(im.displayName)}</strong>
+                <span class="mode-pill">${escapeHtml(formatBytes(im.approxBytes))}</span>
+              </div>
+              <p>${escapeHtml(im.shortHint)}</p>
+            </button>`,
+          ).join('')}
+        </div>
         <div class="field-group">
           <label class="field-label" for="img-prompt-input">Описание изображения</label>
           <textarea id="img-prompt-input" class="field-textarea" rows="3" placeholder="Например: киберпанк город ночью под дождём, неоновый фиолетовый свет, высокая детализация…" required></textarea>
@@ -792,6 +963,13 @@ export class AppShell {
         </div>
       </form>
     `;
+    const cards = Array.from(handle.body.querySelectorAll<HTMLButtonElement>('[data-image-model]'));
+    cards.forEach((c) => {
+      c.addEventListener('click', () => {
+        selectedImageId = c.dataset.imageModel!;
+        cards.forEach((x) => x.classList.toggle('is-selected', x === c));
+      });
+    });
     const ta = handle.body.querySelector('#img-prompt-input') as HTMLTextAreaElement;
     setTimeout(() => ta.focus(), 50);
     handle.body.querySelector('[data-act="cancel"]')?.addEventListener('click', () => handle.close());
@@ -800,15 +978,17 @@ export class AppShell {
       const prompt = ta.value.trim();
       if (!prompt) return;
       handle.close();
-      await this.runImageGeneration(prompt);
+      await this.runImageGeneration(prompt, selectedImageId);
     });
   }
 
-  private async runImageGeneration(prompt: string): Promise<void> {
+  private async runImageGeneration(prompt: string, imageModelId?: string): Promise<void> {
     if (this.store.get().isGenerating) {
       showToast('Дождитесь завершения текущей генерации.', 'warning');
       return;
     }
+    const imgSpec = getImageSpec(imageModelId ?? this.store.get().settings.modelDefaults?.imageModelId);
+    const engineLabel = imgSpec.displayName === 'ouGPT Image 1 Turbo' ? 'ouGPT Image 1 Turbo' : 'ouGPT Image 1';
     const chat = await this.ensureActiveChat(prompt);
     const isFirstExchange = this.store.get().messages.length === 0;
     const userMsg: ChatMessage = {
@@ -824,7 +1004,7 @@ export class AppShell {
     this.store.update({
       messages: [...this.store.get().messages, userMsg],
       isGenerating: true,
-      moduleBusyText: 'Запуск ouGPT Image 1…',
+      moduleBusyText: `Запуск ${imgSpec.displayName}…`,
     });
 
     const st = this.store.get();
@@ -838,7 +1018,7 @@ export class AppShell {
       role: 'assistant',
       content: '',
       createdAt: Date.now() + 1,
-      modelName: 'ouGPT Image 1',
+      modelName: imgSpec.displayName,
     };
 
     try {
@@ -849,6 +1029,8 @@ export class AppShell {
       }
       const media = await generateImageWithOuImage({
         prompt,
+        imageModelId: imgSpec.id,
+        displayName: engineLabel,
         activeVariant,
         llm: this.llm,
         vram: this.vram,
@@ -857,13 +1039,13 @@ export class AppShell {
       });
       assistantMsg.media = media;
       assistantMsg.content = media.translatedPrompt
-        ? `Готово! Изображение создано **ouGPT Image 1** (адаптированный промпт: *${media.translatedPrompt.replace(/[*_`]/g, '')}*).`
-        : 'Готово! Изображение создано **ouGPT Image 1**.';
+        ? `Готово! Изображение создано **${imgSpec.displayName}** (адаптированный промпт: *${media.translatedPrompt.replace(/[*_`]/g, '')}*).`
+        : `Готово! Изображение создано **${imgSpec.displayName}**.`;
     } catch (err) {
       if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
         assistantMsg.aborted = true;
       } else {
-        assistantMsg.error = `Ошибка ouGPT Image 1: ${err instanceof Error ? err.message : String(err)}`;
+        assistantMsg.error = `Ошибка ${imgSpec.displayName}: ${err instanceof Error ? err.message : String(err)}`;
       }
     } finally {
       this.abortController = null;
@@ -891,6 +1073,10 @@ export class AppShell {
   private openMusicModal(): void {
     const st = this.store.get();
     const neuralAllowed = st.hardware.musicNeuralSupported;
+    const hasF16 = st.hardware.hasShaderF16;
+    const defaultMusicSpec = getMusicSpec(st.settings.modelDefaults?.musicModelId);
+    const defaultMode: MusicEngineMode =
+      st.settings.modelDefaults?.musicMode === 'neural' && neuralAllowed ? 'neural' : 'synth';
 
     const handle = openModal({
       title: 'Создание музыки',
@@ -898,12 +1084,14 @@ export class AppShell {
       size: 'md',
     });
 
-    let selectedMode: MusicEngineMode = 'synth';
+    let selectedMode: MusicEngineMode = defaultMode;
+    let selectedMusicId = defaultMusicSpec.id;
+    const initialNeuralSize = formatBytes(getMusicApproxBytes(defaultMusicSpec, hasF16));
 
     handle.body.innerHTML = `
       <form class="modal-form" id="music-gen-form">
         <div class="music-mode-grid">
-          <button type="button" class="mode-card is-selected" data-mode="synth">
+          <button type="button" class="mode-card ${selectedMode === 'synth' ? 'is-selected' : ''}" data-mode="synth">
             <div class="mode-card-head">
               ${icons.sparkle(16)}
               <strong>Композитор ouGPT 1</strong>
@@ -911,15 +1099,29 @@ export class AppShell {
             </div>
             <p>Встроенный Web Audio API синтезатор: модель создаёт гармонию, мелодию и BPM.</p>
           </button>
-          <button type="button" class="mode-card ${neuralAllowed ? '' : 'is-disabled'}" data-mode="neural" ${neuralAllowed ? '' : 'disabled'}>
+          <button type="button" class="mode-card ${selectedMode === 'neural' ? 'is-selected' : ''} ${neuralAllowed ? '' : 'is-disabled'}" data-mode="neural" ${neuralAllowed ? '' : 'disabled'}>
             <div class="mode-card-head">
               ${icons.music(16)}
-              <strong>ouGPT Music 1</strong>
-              <span class="mode-pill">~606 MiB · нейро</span>
+              <strong>${escapeHtml(defaultMusicSpec.displayName)}</strong>
+              <span class="mode-pill" id="music-neural-size-pill">~${escapeHtml(initialNeuralSize)} · нейро</span>
             </div>
             <p>${neuralAllowed ? 'Полноценная генерация аудио через локальную нейросеть в браузере.' : 'Требуется WebGPU (ПК или смартфон от 6 GiB ОЗУ).'}</p>
           </button>
         </div>
+
+        ${
+          neuralAllowed
+            ? `<div class="field-group" id="music-neural-picker" ${selectedMode === 'neural' ? '' : 'hidden'}>
+                 <label class="field-label" for="music-model-select">Модель нейросети</label>
+                 <select id="music-model-select" class="field-select">
+                   ${MUSIC_MODELS.map((mm) => {
+                     const sz = formatBytes(getMusicApproxBytes(mm, hasF16));
+                     return `<option value="${escapeHtml(mm.id)}" ${mm.id === selectedMusicId ? 'selected' : ''}>${escapeHtml(mm.displayName)} — ~${escapeHtml(sz)} (${escapeHtml(mm.shortHint)})</option>`;
+                   }).join('')}
+                 </select>
+               </div>`
+            : ''
+        }
 
         <div class="field-group">
           <label class="field-label" for="music-prompt-input">Настроение и стиль трека</label>
@@ -933,12 +1135,22 @@ export class AppShell {
       </form>
     `;
 
+    const picker = handle.body.querySelector<HTMLElement>('#music-neural-picker');
+    const sizePill = handle.body.querySelector<HTMLElement>('#music-neural-size-pill');
+    const modelSel = handle.body.querySelector<HTMLSelectElement>('#music-model-select');
+    modelSel?.addEventListener('change', () => {
+      selectedMusicId = modelSel.value;
+      const spec = getMusicSpec(selectedMusicId);
+      if (sizePill) sizePill.textContent = `~${formatBytes(getMusicApproxBytes(spec, hasF16))} · нейро`;
+    });
+
     const cards = Array.from(handle.body.querySelectorAll<HTMLButtonElement>('.mode-card'));
     cards.forEach((c) => {
       c.addEventListener('click', () => {
         if (c.disabled) return;
         selectedMode = c.dataset.mode as MusicEngineMode;
         cards.forEach((x) => x.classList.toggle('is-selected', x === c));
+        if (picker) picker.hidden = selectedMode !== 'neural';
       });
     });
 
@@ -950,22 +1162,24 @@ export class AppShell {
       const prompt = ta.value.trim();
       if (!prompt) return;
       handle.close();
-      await this.runMusicGeneration(prompt, selectedMode);
+      await this.runMusicGeneration(prompt, selectedMode, selectedMusicId);
     });
   }
 
-  private async runMusicGeneration(prompt: string, mode: MusicEngineMode): Promise<void> {
+  private async runMusicGeneration(prompt: string, mode: MusicEngineMode, musicModelId?: string): Promise<void> {
     if (this.store.get().isGenerating) {
       showToast('Дождитесь завершения текущей генерации.', 'warning');
       return;
     }
+    const st = this.store.get();
+    const musicSpec = getMusicSpec(musicModelId ?? st.settings.modelDefaults?.musicModelId);
     const chat = await this.ensureActiveChat(prompt);
-    const isFirstExchange = this.store.get().messages.length === 0;
+    const isFirstExchange = st.messages.length === 0;
     const userMsg: ChatMessage = {
       id: createId('msg'),
       chatId: chat.id,
       role: 'user',
-      content: `Создай инструментальную музыку (${mode === 'synth' ? 'ouGPT 1' : 'ouGPT Music 1'}): ${prompt}`,
+      content: `Создай инструментальную музыку (${mode === 'synth' ? 'ouGPT 1' : musicSpec.displayName}): ${prompt}`,
       createdAt: Date.now(),
     };
     await saveMessage(userMsg);
@@ -974,12 +1188,11 @@ export class AppShell {
     this.store.update({
       messages: [...this.store.get().messages, userMsg],
       isGenerating: true,
-      moduleBusyText: mode === 'synth' ? 'Подготовка композитора ouGPT 1…' : 'Запуск ouGPT Music 1…',
+      moduleBusyText: mode === 'synth' ? 'Подготовка композитора ouGPT 1…' : `Запуск ${musicSpec.displayName}…`,
     });
 
-    const st = this.store.get();
-    const activeVariant = st.loadedVariantId
-      ? Object.values(TEXT_VARIANTS).find((v) => v.id === st.loadedVariantId) ?? null
+    const activeVariant = this.store.get().loadedVariantId
+      ? Object.values(TEXT_VARIANTS).find((v) => v.id === this.store.get().loadedVariantId) ?? null
       : null;
 
     const assistantMsg: ChatMessage = {
@@ -988,7 +1201,7 @@ export class AppShell {
       role: 'assistant',
       content: '',
       createdAt: Date.now() + 1,
-      modelName: mode === 'synth' ? 'ouGPT 1' : 'ouGPT Music 1',
+      modelName: mode === 'synth' ? 'ouGPT 1' : musicSpec.displayName,
     };
 
     try {
@@ -1008,6 +1221,9 @@ export class AppShell {
           : await generateMusicWithNeural({
               prompt,
               durationSec: 10,
+              musicModelId: musicSpec.id,
+              hasShaderF16: this.store.get().hardware.hasShaderF16,
+              displayName: musicSpec.displayName,
               activeVariant,
               llm: this.llm,
               vram: this.vram,

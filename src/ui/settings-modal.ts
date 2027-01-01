@@ -1,4 +1,15 @@
-import { MAX_AVATAR_BYTES } from '../config/models';
+import {
+  getImageSpec,
+  getMusicApproxBytes,
+  getMusicSpec,
+  getTextVariantById,
+  getVisionSpec,
+  IMAGE_MODELS,
+  listVariantsForProfile,
+  MAX_AVATAR_BYTES,
+  MUSIC_MODELS,
+  VISION_MODELS,
+} from '../config/models';
 import {
   clearModelCaches,
   factoryResetAll,
@@ -8,17 +19,22 @@ import { escapeHtml, formatBytes } from '../core/format';
 import { saveProfile, saveSettings, saveSubscription } from '../core/storage';
 import type { Store } from '../core/state';
 import { verifyInfinityKey } from '../core/subscription';
+import type { ModuleModelDefaults, MusicEngineMode } from '../types';
 import { icons } from './icons';
 import { confirmDialog, openModal } from './modal';
 import { showToast } from './toast';
 
+export type SettingsTabId = 'profile' | 'models' | 'subscription' | 'instructions' | 'cache';
+
 export function openSettingsModal(params: {
   store: Store;
+  initialTab?: SettingsTabId;
   onCacheCleared: () => Promise<void>;
   onUnloadLlm: () => Promise<void>;
 }): void {
   const { store } = params;
   const st = store.get();
+  const initialTab: SettingsTabId = params.initialTab ?? 'profile';
 
   let pendingAvatarBlob: Blob | null | undefined = undefined;
   let pendingAvatarMime: string | null | undefined = undefined;
@@ -26,7 +42,7 @@ export function openSettingsModal(params: {
 
   const handle = openModal({
     title: 'Настройки',
-    subtitle: 'Профиль, подписка, инструкции и локальное хранилище',
+    subtitle: 'Профиль, модели по умолчанию, подписка и хранилище',
     size: 'lg',
     onClose: () => {
       if (pendingPreviewUrl) {
@@ -37,16 +53,60 @@ export function openSettingsModal(params: {
   });
 
   const isInfinity = st.subscription.plan === 'infinity';
+  const md = st.settings.modelDefaults ?? {};
+  const hasF16 = st.hardware.hasShaderF16;
+  const isMobile = st.hardware.deviceKind === 'mobile';
+
+  const curMiniId = md.miniVariantId ?? listVariantsForProfile('mini')[0].id;
+  const curStdId =
+    md.standardVariantId ??
+    (hasF16
+      ? listVariantsForProfile('standard').find((v) => v.defaultForProfile)?.id
+      : listVariantsForProfile('standard').find((v) => !v.requiresF16)?.id) ??
+    listVariantsForProfile('standard')[0].id;
+  const curProId = md.proVariantId ?? listVariantsForProfile('pro')[0].id;
+  const curVisionId = getVisionSpec(st.hardware.deviceKind, md.visionModelId).id;
+  const curImageId = getImageSpec(md.imageModelId).id;
+  const curMusicId = getMusicSpec(md.musicModelId).id;
+  const curMusicMode: MusicEngineMode = md.musicMode ?? 'synth';
+
+  const renderTextOptions = (profileId: 'mini' | 'standard' | 'pro', selectedId: string) =>
+    listVariantsForProfile(profileId)
+      .map((v) => {
+        const disabled = !hasF16 && v.requiresF16;
+        const sizeLabel = formatBytes(v.weightsBytes);
+        const ctxLabel = `${Math.round(v.contextWindowSize / 1024)}K`;
+        return `<option value="${escapeHtml(v.id)}" ${v.id === selectedId ? 'selected' : ''} ${disabled ? 'disabled' : ''}>${escapeHtml(v.optionLabel)} — ${escapeHtml(sizeLabel)} · ${ctxLabel}${disabled ? ' (нужен shader-f16)' : ''}</option>`;
+      })
+      .join('');
+
+  const renderVisionOptions = () =>
+    VISION_MODELS.map((vm) => {
+      const size = hasF16 ? vm.approxBytesF16 : vm.approxBytesF32;
+      return `<option value="${escapeHtml(vm.id)}" ${vm.id === curVisionId ? 'selected' : ''}>${escapeHtml(vm.displayName)} — ${escapeHtml(formatBytes(size))}</option>`;
+    }).join('');
+
+  const renderImageOptions = () =>
+    IMAGE_MODELS.map((im) => {
+      return `<option value="${escapeHtml(im.id)}" ${im.id === curImageId ? 'selected' : ''}>${escapeHtml(im.displayName)} — ${escapeHtml(formatBytes(im.approxBytes))}</option>`;
+    }).join('');
+
+  const renderMusicOptions = () =>
+    MUSIC_MODELS.map((mm) => {
+      const size = getMusicApproxBytes(mm, hasF16);
+      return `<option value="${escapeHtml(mm.id)}" ${mm.id === curMusicId ? 'selected' : ''}>${escapeHtml(mm.displayName)} — ${escapeHtml(formatBytes(size))}</option>`;
+    }).join('');
 
   handle.body.innerHTML = `
     <div class="settings-tabs" role="tablist">
-      <button type="button" class="settings-tab is-active" data-tab="profile">${icons.user(15)}<span>Профиль</span></button>
-      <button type="button" class="settings-tab" data-tab="subscription">${icons.infinity(15)}<span>Подписка</span></button>
-      <button type="button" class="settings-tab" data-tab="instructions">${icons.shield(15)}<span>Инструкции</span></button>
-      <button type="button" class="settings-tab" data-tab="cache">${icons.database(15)}<span>Кэш и память</span></button>
+      <button type="button" class="settings-tab ${initialTab === 'profile' ? 'is-active' : ''}" data-tab="profile">${icons.user(15)}<span>Профиль</span></button>
+      <button type="button" class="settings-tab ${initialTab === 'models' ? 'is-active' : ''}" data-tab="models">${icons.cpu(15)}<span>Модели</span></button>
+      <button type="button" class="settings-tab ${initialTab === 'subscription' ? 'is-active' : ''}" data-tab="subscription">${icons.infinity(15)}<span>Подписка</span></button>
+      <button type="button" class="settings-tab ${initialTab === 'instructions' ? 'is-active' : ''}" data-tab="instructions">${icons.shield(15)}<span>Инструкции</span></button>
+      <button type="button" class="settings-tab ${initialTab === 'cache' ? 'is-active' : ''}" data-tab="cache">${icons.database(15)}<span>Кэш и память</span></button>
     </div>
 
-    <div class="settings-panel is-active" data-panel="profile">
+    <div class="settings-panel ${initialTab === 'profile' ? 'is-active' : ''}" data-panel="profile">
       <div class="avatar-picker">
         <div class="avatar-preview-ring" id="set-avatar-preview">
           ${st.avatarUrl ? `<img src="${escapeHtml(st.avatarUrl)}" alt="Аватар" />` : `<span class="avatar-placeholder">${icons.user(34)}</span>`}
@@ -72,15 +132,73 @@ export function openSettingsModal(params: {
       </div>
     </div>
 
-    <div class="settings-panel" data-panel="subscription">
+    <div class="settings-panel ${initialTab === 'models' ? 'is-active' : ''}" data-panel="models">
+      <div class="info-banner">
+        ${icons.sparkle(16)}
+        <span>Выберите модель по умолчанию для каждого модуля. Изменения применяются при следующей генерации${hasF16 ? '' : ' (обнаружен режим без shader-f16)'}.</span>
+      </div>
+
+      <div class="models-grid-form">
+        <div class="field-group">
+          <label class="field-label" for="set-mod-mini">ouGPT 1 Mini (лёгкий слот)</label>
+          <select id="set-mod-mini" class="field-select">${renderTextOptions('mini', curMiniId)}</select>
+          <p class="field-hint" id="set-hint-mini"></p>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="set-mod-std">ouGPT 1 (базовый слот)</label>
+          <select id="set-mod-std" class="field-select">${renderTextOptions('standard', curStdId)}</select>
+          <p class="field-hint" id="set-hint-std"></p>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="set-mod-pro">ouGPT 1 Pro (мощный слот / ouGPT Max)</label>
+          <select id="set-mod-pro" class="field-select">${renderTextOptions('pro', curProId)}</select>
+          <p class="field-hint" id="set-hint-pro"></p>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="set-mod-vision">ouGPT Vision 1 (распознавание фото)</label>
+          <select id="set-mod-vision" class="field-select">${renderVisionOptions()}</select>
+          <p class="field-hint" id="set-hint-vision"></p>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="set-mod-image">ouGPT Image 1 (генерация изображений)</label>
+          <select id="set-mod-image" class="field-select">${renderImageOptions()}</select>
+          <p class="field-hint" id="set-hint-image"></p>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="set-mod-music">ouGPT Music 1 (нейросетевая музыка)</label>
+          <select id="set-mod-music" class="field-select">${renderMusicOptions()}</select>
+          <p class="field-hint" id="set-hint-music"></p>
+        </div>
+
+        <div class="field-group models-grid-span-full">
+          <label class="field-label" for="set-mod-music-mode">Режим музыки по умолчанию</label>
+          <select id="set-mod-music-mode" class="field-select">
+            <option value="synth" ${curMusicMode === 'synth' ? 'selected' : ''}>Композитор ouGPT 1 (Web Audio · мгновенно)</option>
+            <option value="neural" ${curMusicMode === 'neural' ? 'selected' : ''}>Нейросеть ouGPT Music 1 (локальная модель)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="settings-save-row settings-save-row--split">
+        <button type="button" class="btn btn--ghost" id="set-reset-models">Сбросить по умолчанию</button>
+        <button type="button" class="btn btn--primary" id="set-save-models">Сохранить модели</button>
+      </div>
+    </div>
+
+    <div class="settings-panel ${initialTab === 'subscription' ? 'is-active' : ''}" data-panel="subscription">
       <div class="sub-status-card ${isInfinity ? 'is-infinity' : ''}">
         <div class="sub-status-icon">${isInfinity ? icons.infinity(22) : icons.lock(20)}</div>
         <div class="sub-status-info">
           <div class="sub-status-title">${isInfinity ? 'Тариф Infinity активен' : 'Базовый тариф Free'}</div>
           <div class="sub-status-desc">${
             isInfinity
-              ? 'Максимальный уровень размышлений Infinity полностью разблокирован.'
-              : 'Активируйте ключ по ID устройства, чтобы открыть режим размышлений Infinity.'
+              ? 'Максимальный уровень размышлений Infinity и режим ouGPT Max полностью разблокированы.'
+              : 'Активируйте ключ по ID устройства, чтобы открыть режим размышлений Infinity и слияние ouGPT Max.'
           }</div>
         </div>
       </div>
@@ -102,7 +220,7 @@ export function openSettingsModal(params: {
       </div>
     </div>
 
-    <div class="settings-panel" data-panel="instructions">
+    <div class="settings-panel ${initialTab === 'instructions' ? 'is-active' : ''}" data-panel="instructions">
       <div class="info-banner">
         ${icons.shield(16)}
         <span>Защищённый системный профиль <strong>ouGPT 1</strong> (ouForge) всегда активен. Ниже можно добавить свои пожелания по стилю и формату ответов.</span>
@@ -116,7 +234,7 @@ export function openSettingsModal(params: {
       </div>
     </div>
 
-    <div class="settings-panel" data-panel="cache">
+    <div class="settings-panel ${initialTab === 'cache' ? 'is-active' : ''}" data-panel="cache">
       <div class="hardware-card">
         <div class="hw-title">${icons.cpu(15)}<span>Оборудование браузера</span></div>
         <div class="hw-grid">
@@ -149,6 +267,94 @@ export function openSettingsModal(params: {
       </p>
     </div>
   `;
+
+  // Models hints updater
+  const selMini = handle.body.querySelector('#set-mod-mini') as HTMLSelectElement;
+  const selStd = handle.body.querySelector('#set-mod-std') as HTMLSelectElement;
+  const selPro = handle.body.querySelector('#set-mod-pro') as HTMLSelectElement;
+  const selVision = handle.body.querySelector('#set-mod-vision') as HTMLSelectElement;
+  const selImage = handle.body.querySelector('#set-mod-image') as HTMLSelectElement;
+  const selMusic = handle.body.querySelector('#set-mod-music') as HTMLSelectElement;
+  const selMusicMode = handle.body.querySelector('#set-mod-music-mode') as HTMLSelectElement;
+
+  const updateModelHints = () => {
+    const miniV = getTextVariantById(selMini.value);
+    const stdV = getTextVariantById(selStd.value);
+    const proV = getTextVariantById(selPro.value);
+    const visM = getVisionSpec(st.hardware.deviceKind, selVision.value);
+    const imgM = getImageSpec(selImage.value);
+    const musM = getMusicSpec(selMusic.value);
+
+    const setHint = (id: string, text: string) => {
+      const el = handle.body.querySelector(id);
+      if (el) el.textContent = text;
+    };
+    setHint('#set-hint-mini', miniV ? `${miniV.shortHint} · ~${miniV.vramGB.toFixed(2)} GiB VRAM · ${miniV.description}` : '');
+    setHint('#set-hint-std', stdV ? `${stdV.shortHint} · ~${stdV.vramGB.toFixed(2)} GiB VRAM · ${stdV.description}` : '');
+    setHint('#set-hint-pro', proV ? `${proV.shortHint} · ~${proV.vramGB.toFixed(2)} GiB VRAM · ${proV.description}` : '');
+    setHint(
+      '#set-hint-vision',
+      visM.singleShardWarning
+        ? `⚠ ${visM.singleShardWarning}`
+        : `${visM.shortHint} · ${isMobile ? 'подходит для смартфона' : 'оптимизировано для ПК'}`,
+    );
+    setHint('#set-hint-image', `${imgM.shortHint} · кэш ${formatBytes(imgM.approxBytes)}`);
+    setHint('#set-hint-music', `${musM.shortHint} · кэш ${formatBytes(getMusicApproxBytes(musM, hasF16))}`);
+  };
+  updateModelHints();
+  [selMini, selStd, selPro, selVision, selImage, selMusic].forEach((el) =>
+    el.addEventListener('change', updateModelHints),
+  );
+
+  handle.body.querySelector('#set-save-models')?.addEventListener('click', async () => {
+    const nextDefaults: ModuleModelDefaults = {
+      miniVariantId: selMini.value,
+      standardVariantId: selStd.value,
+      proVariantId: selPro.value,
+      visionModelId: selVision.value,
+      imageModelId: selImage.value,
+      musicModelId: selMusic.value,
+      musicMode: selMusicMode.value === 'neural' ? 'neural' : 'synth',
+    };
+    const nextSettings = { ...store.get().settings, modelDefaults: nextDefaults };
+    await saveSettings(nextSettings);
+    store.update({ settings: nextSettings });
+    showToast('Модели по умолчанию сохранены.', 'success');
+  });
+
+  handle.body.querySelector('#set-reset-models')?.addEventListener('click', async () => {
+    const defaultMini = listVariantsForProfile('mini')[0].id;
+    const defaultStd = hasF16 ? 'ougpt-1-q4f16' : 'ougpt-1-q4f32';
+    const defaultPro = listVariantsForProfile('pro')[0].id;
+    const defaultVis = getVisionSpec(st.hardware.deviceKind).id;
+    const defaultImg = IMAGE_MODELS[0].id;
+    const defaultMus = MUSIC_MODELS[0].id;
+
+    selMini.value = defaultMini;
+    selStd.value = defaultStd;
+    selPro.value = defaultPro;
+    selVision.value = defaultVis;
+    selImage.value = defaultImg;
+    selMusic.value = defaultMus;
+    selMusicMode.value = 'synth';
+    updateModelHints();
+
+    const nextSettings = {
+      ...store.get().settings,
+      modelDefaults: {
+        miniVariantId: defaultMini,
+        standardVariantId: defaultStd,
+        proVariantId: defaultPro,
+        visionModelId: defaultVis,
+        imageModelId: defaultImg,
+        musicModelId: defaultMus,
+        musicMode: 'synth' as MusicEngineMode,
+      },
+    };
+    await saveSettings(nextSettings);
+    store.update({ settings: nextSettings });
+    showToast('Сброшено к рекомендуемым моделям.', 'info');
+  });
 
   // Tabs switching
   const tabs = Array.from(handle.body.querySelectorAll<HTMLButtonElement>('.settings-tab'));
@@ -291,6 +497,10 @@ export function openSettingsModal(params: {
       <div class="cached-modules-list">${listHtml}</div>
     `;
   };
+
+  if (initialTab === 'cache') {
+    void refreshStorage();
+  }
 
   handle.body.querySelector('#set-clear-cache')?.addEventListener('click', async () => {
     const ok = await confirmDialog({

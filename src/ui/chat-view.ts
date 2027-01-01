@@ -9,6 +9,8 @@ import { showToast } from './toast';
 
 export interface ChatViewCallbacks {
   onQuickPrompt: (text: string) => void;
+  onContinueMessage?: (msgId: string) => void;
+  onRetryMessage?: (msgId: string) => void;
 }
 
 function downloadTextFile(text: string, filename: string): void {
@@ -93,6 +95,18 @@ export class ChatView {
         return;
       }
 
+      const continueBtn = target.closest<HTMLButtonElement>('[data-continue-msg]');
+      if (continueBtn) {
+        this.cb.onContinueMessage?.(continueBtn.dataset.continueMsg!);
+        return;
+      }
+
+      const retryBtn = target.closest<HTMLButtonElement>('[data-retry-msg]');
+      if (retryBtn) {
+        this.cb.onRetryMessage?.(retryBtn.dataset.retryMsg!);
+        return;
+      }
+
       const imgExpand = target.closest<HTMLElement>('[data-img-lightbox]');
       if (imgExpand) {
         openImageLightbox(
@@ -145,23 +159,28 @@ export class ChatView {
     isThinkingActive: boolean,
     reasoningLevel: ChatMessage['reasoningLevel'],
     thinkingMs?: number,
+    isMaxMode = false,
   ): string {
-    const isInfinity = reasoningLevel === 'infinity';
+    const isInfinity = reasoningLevel === 'infinity' || isMaxMode;
     const userChoice = this.manualThinkOpen.get(msgId);
     // Keep collapsed by default; auto-expand only if generation finished with thinking text and no final answer.
     const isOpen = userChoice !== undefined ? userChoice : false;
     const label = isThinkingActive
-      ? isInfinity
-        ? 'Думает (Infinity)…'
-        : 'Думает…'
+      ? isMaxMode
+        ? 'Думает (ouGPT Max)…'
+        : isInfinity
+          ? 'Думает (Infinity)…'
+          : 'Думает…'
       : thinkingMs
-        ? `Ход мыслей · ${(thinkingMs / 1000).toFixed(1)} с`
-        : 'Ход мыслей';
+        ? `${isMaxMode ? 'ouGPT Max · ход мыслей' : 'Ход мыслей'} · ${(thinkingMs / 1000).toFixed(1)} с`
+        : isMaxMode
+          ? 'ouGPT Max · ход мыслей'
+          : 'Ход мыслей';
 
     return `
-      <div class="think-card ${isThinkingActive ? 'is-thinking' : ''} ${isInfinity ? 'is-infinity' : ''} ${isOpen ? 'is-open' : ''}">
+      <div class="think-card ${isThinkingActive ? 'is-thinking' : ''} ${isInfinity ? 'is-infinity' : ''} ${isMaxMode ? 'is-max' : ''} ${isOpen ? 'is-open' : ''}">
         <button type="button" class="think-toggle" data-think-toggle="${escapeHtml(msgId)}">
-          <span class="think-icon">${isInfinity ? icons.infinity(15) : icons.brain(15)}</span>
+          <span class="think-icon">${isMaxMode ? icons.fusionBolt(15) : isInfinity ? icons.infinity(15) : icons.brain(15)}</span>
           <span class="think-label">${escapeHtml(label)}</span>
           ${isThinkingActive ? '<span class="think-pulse-dots"><i></i><i></i><i></i></span>' : ''}
           <span class="think-chevron">${icons.chevronRight(14)}</span>
@@ -223,9 +242,27 @@ export class ChatView {
         false,
         msg.reasoningLevel,
         msg.thinkingMs,
+        Boolean(msg.isMaxMode),
       );
     }
     body.appendChild(thinkHost);
+
+    if (msg.visionNotes && msg.visionNotes.length > 0) {
+      const details = document.createElement('details');
+      details.className = 'vision-notes-card';
+      details.innerHTML = `
+        <summary>${icons.eye(13)}<span>Описание изображения (${msg.visionNotes.length})</span></summary>
+        <div class="vision-notes-list">
+          ${msg.visionNotes
+            .map(
+              (vn) =>
+                `<div class="vision-note-item"><strong>${escapeHtml(vn.name)}</strong><p>${escapeHtml(vn.text)}</p></div>`,
+            )
+            .join('')}
+        </div>
+      `;
+      body.appendChild(details);
+    }
 
     const contentHost = document.createElement('div');
     contentHost.className = 'msg-markdown markdown-body';
@@ -285,6 +322,22 @@ export class ChatView {
       errEl.className = 'msg-error-banner';
       errEl.innerHTML = `${icons.alert(15)}<span>${escapeHtml(msg.error)}</span>`;
       body.appendChild(errEl);
+    } else if (msg.stopReason === 'length') {
+      const truncEl = document.createElement('div');
+      truncEl.className = 'msg-notice-banner is-warn';
+      truncEl.innerHTML = `
+        <span class="msg-notice-text">${icons.alert(14)}<span>Ответ обрезан по лимиту токенов.</span></span>
+        <button type="button" class="msg-inline-action" data-continue-msg="${escapeHtml(msg.id)}">Продолжить</button>
+      `;
+      body.appendChild(truncEl);
+    } else if (msg.stopReason === 'repetition') {
+      const repEl = document.createElement('div');
+      repEl.className = 'msg-notice-banner is-warn';
+      repEl.innerHTML = `
+        <span class="msg-notice-text">${icons.alert(14)}<span>Остановлено из-за зацикливания модели. Попробуйте повторить или выбрать модель сильнее.</span></span>
+        <button type="button" class="msg-inline-action" data-retry-msg="${escapeHtml(msg.id)}">Повторить</button>
+      `;
+      body.appendChild(repEl);
     } else if (msg.aborted) {
       const abEl = document.createElement('div');
       abEl.className = 'msg-aborted-tag';
@@ -294,7 +347,7 @@ export class ChatView {
 
     if (msg.modelName && !state.isGenerating) {
       const meta = document.createElement('div');
-      meta.className = 'msg-meta-row';
+      meta.className = `msg-meta-row ${msg.isMaxMode ? 'is-max' : ''}`;
       meta.textContent = msg.modelName;
       body.appendChild(meta);
     }
@@ -336,7 +389,7 @@ export class ChatView {
       this.allowDesktopPreview ? 1 : 0,
       ...state.messages.map(
         (m) =>
-          `${m.id}:${m.content.length}:${m.thinking?.length ?? 0}:${m.error ?? ''}:${m.aborted ? 1 : 0}:${m.media ? m.media.filename : ''}:${m.sources?.length ?? 0}:${m.modelName ?? ''}`,
+          `${m.id}:${m.content.length}:${m.thinking?.length ?? 0}:${m.error ?? ''}:${m.aborted ? 1 : 0}:${m.stopReason ?? ''}:${m.isMaxMode ? 1 : 0}:${m.visionNotes?.length ?? 0}:${m.media ? m.media.filename : ''}:${m.sources?.length ?? 0}:${m.modelName ?? ''}`,
       ),
     ].join('|');
 
@@ -366,6 +419,7 @@ export class ChatView {
     isThinking: boolean;
     hasThinkBlock: boolean;
     reasoningLevel: ChatMessage['reasoningLevel'];
+    isMaxMode?: boolean;
     thinkingMs?: number;
     statusText?: string;
   }): void {
@@ -382,20 +436,26 @@ export class ChatView {
     const thinkHost = article.querySelector('.msg-think-host') as HTMLElement | null;
     if (thinkHost) {
       if (params.hasThinkBlock || params.thinking) {
-        const isInfinity = params.reasoningLevel === 'infinity';
+        const isMaxMode = Boolean(params.isMaxMode);
+        const isInfinity = params.reasoningLevel === 'infinity' || isMaxMode;
         const isOpen = this.manualThinkOpen.get(params.msgId) ?? false;
         const label = params.isThinking
-          ? isInfinity
-            ? 'Думает (Infinity)…'
-            : 'Думает…'
+          ? isMaxMode
+            ? 'Думает (ouGPT Max)…'
+            : isInfinity
+              ? 'Думает (Infinity)…'
+              : 'Думает…'
           : params.thinkingMs
-            ? `Ход мыслей · ${(params.thinkingMs / 1000).toFixed(1)} с`
-            : 'Ход мыслей';
+            ? `${isMaxMode ? 'ouGPT Max · ход мыслей' : 'Ход мыслей'} · ${(params.thinkingMs / 1000).toFixed(1)} с`
+            : isMaxMode
+              ? 'ouGPT Max · ход мыслей'
+              : 'Ход мыслей';
 
         const existingCard = thinkHost.querySelector<HTMLElement>('.think-card');
         if (existingCard) {
           existingCard.classList.toggle('is-thinking', params.isThinking);
           existingCard.classList.toggle('is-infinity', isInfinity);
+          existingCard.classList.toggle('is-max', isMaxMode);
           existingCard.classList.toggle('is-open', isOpen);
           const labelEl = existingCard.querySelector<HTMLElement>('.think-label');
           if (labelEl) labelEl.textContent = label;
@@ -420,6 +480,7 @@ export class ChatView {
             params.isThinking,
             params.reasoningLevel,
             params.thinkingMs,
+            isMaxMode,
           );
         }
       } else {

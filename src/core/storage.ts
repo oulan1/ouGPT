@@ -18,6 +18,14 @@ export const DEFAULT_SETTINGS: AppSettings = {
   reasoningLevel: 'off',
   sidebarCollapsed: false,
   webSearchEnabled: false,
+  modelDefaults: {
+    miniVariantId: 'ougpt-1-mini-q4f16',
+    standardVariantId: 'ougpt-1-q4f16',
+    proVariantId: 'ougpt-1-pro-q4f16',
+    imageModelId: 'image-sdxs-512',
+    musicModelId: 'music-gen-v1',
+    musicMode: 'synth',
+  },
 };
 
 let dbPromise: Promise<IDBDatabase> | null = null;

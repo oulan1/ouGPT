@@ -1,6 +1,7 @@
 /// <reference lib="webworker" />
 import * as transformers from '@huggingface/transformers';
 import { getVisionSpec } from '../config/models';
+import { stripThinkingBlocks } from '../core/thinking';
 import type { DeviceKind } from '../types';
 
 export type VisionWorkerRequest = {
@@ -8,6 +9,8 @@ export type VisionWorkerRequest = {
   items: Array<{ id: string; imageBlob: Blob }>;
   userQuestion: string;
   deviceKind: DeviceKind;
+  visionModelId?: string;
+  hasShaderF16?: boolean;
 };
 
 export type VisionWorkerResponse =
@@ -43,20 +46,33 @@ function post(msg: VisionWorkerResponse): void {
   ctx.postMessage(msg);
 }
 
-function stripVisionPromptFallback(raw: string): string {
-  // Match the LAST assistant turn marker so "assistant" in a user question or screenshot never clips output.
-  const markers = ['<|im_start|>assistant', '\nAssistant:', 'Assistant:', '\nassistant:'];
-  let bestEnd = -1;
-  for (const m of markers) {
-    const idx = raw.lastIndexOf(m);
-    if (idx !== -1 && idx + m.length > bestEnd) {
-      bestEnd = idx + m.length;
+function cleanVisionOutput(raw: string, stripMarkers: boolean): string {
+  let text = stripThinkingBlocks(raw);
+  if (stripMarkers) {
+    // Match the LAST assistant turn marker so "assistant"/"model" in a prompt or screenshot never clips output.
+    const markers = [
+      '<|im_start|>assistant',
+      '<start_of_turn>model',
+      '\nAssistant:',
+      'Assistant:',
+      '\nassistant:',
+    ];
+    let bestEnd = -1;
+    for (const m of markers) {
+      const idx = text.lastIndexOf(m);
+      if (idx !== -1 && idx + m.length > bestEnd) {
+        bestEnd = idx + m.length;
+      }
+    }
+    if (bestEnd !== -1) {
+      text = text.slice(bestEnd);
     }
   }
-  const sliced = bestEnd !== -1 ? raw.slice(bestEnd) : raw;
-  return sliced
+  return text
     .replace(/<\|im_end\|>/g, '')
     .replace(/<end_of_utterance>/g, '')
+    .replace(/<end_of_turn>/g, '')
+    .replace(/<eos>/g, '')
     .replace(/^\s*:\s*/, '')
     .trim();
 }
@@ -73,37 +89,75 @@ function sliceGeneratedTokenIds(outputIds: unknown, inputs: Record<string, unkno
   return outputIds;
 }
 
+async function downscaleImageBlob(blob: Blob, maxEdgePx: number): Promise<Blob> {
+  if (typeof createImageBitmap !== 'function' || typeof OffscreenCanvas === 'undefined') {
+    return blob;
+  }
+  let bmp: ImageBitmap | null = null;
+  try {
+    bmp = await createImageBitmap(blob);
+    const maxDim = Math.max(bmp.width, bmp.height);
+    if (maxDim <= maxEdgePx) return blob;
+    const scale = maxEdgePx / maxDim;
+    const targetW = Math.max(1, Math.round(bmp.width * scale));
+    const targetH = Math.max(1, Math.round(bmp.height * scale));
+    const canvas = new OffscreenCanvas(targetW, targetH);
+    const c = canvas.getContext('2d');
+    if (!c) return blob;
+    c.drawImage(bmp, 0, 0, targetW, targetH);
+    return await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
+  } catch {
+    return blob;
+  } finally {
+    bmp?.close();
+  }
+}
+
+function pickVisionLoader(kind: ReturnType<typeof getVisionSpec>['kind']) {
+  switch (kind) {
+    case 'qwen2_5_vl':
+      return tfAny.Qwen2_5_VLForConditionalGeneration ?? tfAny.AutoModelForImageTextToText;
+    case 'qwen3_vl':
+      return tfAny.Qwen3VLForConditionalGeneration ?? tfAny.AutoModelForImageTextToText;
+    case 'qwen3_5_vl':
+      return tfAny.Qwen3_5ForConditionalGeneration ?? tfAny.AutoModelForImageTextToText;
+    case 'gemma3':
+      return tfAny.Gemma3ForConditionalGeneration ?? tfAny.AutoModelForImageTextToText;
+    case 'smolvlm':
+    default:
+      return tfAny.Idefics3ForConditionalGeneration ?? tfAny.AutoModelForImageTextToText ?? tfAny.AutoModelForVision2Seq;
+  }
+}
+
 async function runDescribe(req: VisionWorkerRequest): Promise<void> {
   if (!req.items.length) {
     post({ type: 'result', descriptions: {} });
     return;
   }
 
-  const spec = getVisionSpec(req.deviceKind);
-  post({ type: 'progress', progress: 5, status: 'Загрузка ouGPT Vision 1…' });
+  const spec = getVisionSpec(req.deviceKind, req.visionModelId);
+  const dtype = req.hasShaderF16 ? spec.f16Dtype : spec.f32Dtype;
+  post({ type: 'progress', progress: 5, status: `Загрузка ${spec.displayName}…` });
 
   const progress_callback = (info: { status?: string; progress?: number; file?: string }) => {
     if (typeof info.progress === 'number') {
       post({
         type: 'progress',
         progress: Math.min(90, Math.round(info.progress * 0.9)),
-        status: info.file ? `ouGPT Vision 1: ${info.file}` : 'Загрузка ouGPT Vision 1…',
+        status: info.file ? `${spec.displayName}: ${info.file}` : `Загрузка ${spec.displayName}…`,
       });
     }
   };
 
   const processor = await AutoProcessor.from_pretrained(spec.repoId, { progress_callback });
-  const loader =
-    spec.kind === 'qwen3_vl'
-      ? tfAny.Qwen3VLForConditionalGeneration ?? tfAny.AutoModelForImageTextToText
-      : tfAny.Idefics3ForConditionalGeneration ?? tfAny.AutoModelForImageTextToText ?? tfAny.AutoModelForVision2Seq;
+  const loader = pickVisionLoader(spec.kind);
 
   if (!loader) {
-    throw new Error('Внутренняя ошибка: класс модели ouGPT Vision 1 недоступен.');
+    throw new Error(`Внутренняя ошибка: класс модели ${spec.displayName} недоступен.`);
   }
 
   const model = await loader.from_pretrained(spec.repoId, {
-    dtype: spec.dtype,
+    dtype,
     device: 'webgpu',
     progress_callback,
   });
@@ -111,8 +165,8 @@ async function runDescribe(req: VisionWorkerRequest): Promise<void> {
   try {
     const descriptions: Record<string, string> = {};
     const ask = req.userQuestion.trim()
-      ? `Подробно опиши изображение и ответь на вопрос: ${req.userQuestion.trim()}`
-      : 'Подробно и точно опиши всё, что изображено на картинке, включая видимый текст.';
+      ? `Внимательно рассмотри изображение, подробно и точно опиши объекты, людей/персонажей, стиль и видимый текст, затем ответь на вопрос: ${req.userQuestion.trim()}`
+      : 'Подробно и точно опиши всё, что изображено на картинке, включая объекты, персонажей, стиль и любой видимый текст.';
 
     const messages = [
       {
@@ -124,11 +178,22 @@ async function runDescribe(req: VisionWorkerRequest): Promise<void> {
       },
     ];
 
+    const templateOpts: Record<string, unknown> = {
+      add_generation_prompt: true,
+      tokenize: false,
+    };
+    // Qwen3.5 ONNX chat_template defaults enable_thinking=true; disable it so VLM answers directly.
+    if (spec.disableThinking) {
+      templateOpts.enable_thinking = false;
+    }
+
     const textPrompt = (
       processor as unknown as {
         apply_chat_template: (msgs: unknown, opts: Record<string, unknown>) => string;
       }
-    ).apply_chat_template(messages, { add_generation_prompt: true, tokenize: false });
+    ).apply_chat_template(messages, templateOpts);
+
+    const maxNewTokens = req.deviceKind === 'mobile' ? 384 : 512;
 
     for (let i = 0; i < req.items.length; i++) {
       const item = req.items[i];
@@ -142,14 +207,15 @@ async function runDescribe(req: VisionWorkerRequest): Promise<void> {
             : 'Анализ изображения…',
       });
 
-      const image = await RawImage.fromBlob(item.imageBlob);
+      const preparedBlob = await downscaleImageBlob(item.imageBlob, spec.maxEdgePx);
+      const image = await RawImage.fromBlob(preparedBlob);
       const inputs = await (
         processor as unknown as (text: string, images: unknown) => Promise<Record<string, unknown>>
       )(textPrompt, [image]);
 
       const outputIds = await model.generate({
         ...inputs,
-        max_new_tokens: 280,
+        max_new_tokens: maxNewTokens,
         do_sample: false,
       });
 
@@ -161,8 +227,11 @@ async function runDescribe(req: VisionWorkerRequest): Promise<void> {
       ).batch_decode(sliced, { skip_special_tokens: true });
 
       const raw = decoded?.[0] ?? '';
-      const cleaned = sliced !== outputIds ? raw.replace(/<\|im_end\|>|<end_of_utterance>/g, '').trim() : stripVisionPromptFallback(raw);
-      descriptions[item.id] = cleaned || raw.trim();
+      const cleaned = cleanVisionOutput(raw, sliced === outputIds);
+      if (!cleaned) {
+        throw new Error(`${spec.displayName} вернул пустое описание изображения.`);
+      }
+      descriptions[item.id] = cleaned;
     }
 
     post({ type: 'progress', progress: 100, status: 'Готово' });

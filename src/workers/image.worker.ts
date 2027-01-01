@@ -1,11 +1,12 @@
 /// <reference lib="webworker" />
 import * as ort from 'onnxruntime-web/webgpu';
-import { MODULE_MODELS } from '../config/models';
+import { getImageSpec } from '../config/models';
 import { ClipBpeTokenizer } from '../core/clip-bpe';
 
 export type ImageWorkerRequest = {
   type: 'generate';
   prompt: string;
+  imageModelId?: string;
   seed?: number;
 };
 
@@ -64,7 +65,7 @@ async function fetchCachedArrayBuffer(
     offset += ch.byteLength;
   }
 
-  // Persist into dedicated Cache API bucket without duplicating the 600 MB buffer via .slice().
+  // Persist into dedicated Cache API bucket without duplicating the buffer via .slice().
   try {
     await cache.put(
       url,
@@ -107,6 +108,21 @@ function createSeededRandn(seed: number, length: number, sigma: number): Float32
   return out;
 }
 
+function buildInputIdsTensor(
+  session: ort.InferenceSession,
+  inputName: string,
+  ids: BigInt64Array,
+): ort.Tensor {
+  const meta = session.inputMetadata?.find((m) => m.name === inputName);
+  const dtype = meta && 'type' in meta ? meta.type : 'int64';
+  if (dtype === 'int32') {
+    const i32 = new Int32Array(ids.length);
+    for (let i = 0; i < ids.length; i++) i32[i] = Number(ids[i]);
+    return new ort.Tensor('int32', i32, [1, ids.length]);
+  }
+  return new ort.Tensor('int64', ids, [1, ids.length]);
+}
+
 function buildTimestepTensor(session: ort.InferenceSession, inputName: string, timestep: number): ort.Tensor {
   const meta = session.inputMetadata?.find((m) => m.name === inputName);
   const dtype = meta && 'type' in meta ? meta.type : 'float32';
@@ -119,22 +135,22 @@ function buildTimestepTensor(session: ort.InferenceSession, inputName: string, t
   return new ort.Tensor('float32', new Float32Array([timestep]), [1]);
 }
 
-async function runGenerate(prompt: string, seed: number): Promise<void> {
-  const cfg = MODULE_MODELS.image;
+async function runGenerate(prompt: string, seed: number, imageModelId?: string): Promise<void> {
+  const cfg = getImageSpec(imageModelId);
   const cache = await caches.open(cfg.cacheName);
 
   const weights = {
     vocab: 0.005,
     merges: 0.005,
-    textEncoder: 0.28,
-    unet: 0.70,
-    vaeDecoder: 0.01,
+    textEncoder: 0.24,
+    unet: 0.69,
+    vaeDecoder: 0.06,
   };
   let completed = 0;
   const reportDownload = (fileWeight: number, label: string) => (loaded: number, total: number) => {
     const frac = total > 0 ? Math.min(1, loaded / total) : 0;
     const pct = Math.min(82, Math.round((completed + fileWeight * frac) * 82));
-    post({ type: 'progress', progress: pct, status: `Загрузка ouGPT Image 1: ${label}…` });
+    post({ type: 'progress', progress: pct, status: `Загрузка ${cfg.displayName}: ${label}…` });
   };
 
   const sessionOpts: ort.InferenceSession.SessionOptions = {
@@ -145,7 +161,7 @@ async function runGenerate(prompt: string, seed: number): Promise<void> {
   // Stage 1: Tokenizer + CLIP text encoder (released before downloading UNet to minimize peak RAM).
   const vocabBuf = await fetchCachedArrayBuffer(
     cache,
-    cfg.baseUrl + cfg.files.vocab,
+    cfg.files.vocab,
     'словаря',
     reportDownload(weights.vocab, 'словарь'),
   );
@@ -153,7 +169,7 @@ async function runGenerate(prompt: string, seed: number): Promise<void> {
 
   const mergesBuf = await fetchCachedArrayBuffer(
     cache,
-    cfg.baseUrl + cfg.files.merges,
+    cfg.files.merges,
     'правил токенизатора',
     reportDownload(weights.merges, 'токенизатор'),
   );
@@ -167,28 +183,31 @@ async function runGenerate(prompt: string, seed: number): Promise<void> {
 
   let textEncBuf: ArrayBuffer | null = await fetchCachedArrayBuffer(
     cache,
-    cfg.baseUrl + cfg.files.textEncoder,
+    cfg.files.textEncoder,
     'текстового энкодера',
     reportDownload(weights.textEncoder, 'текстовый энкодер'),
   );
   completed += weights.textEncoder;
 
-  post({ type: 'progress', progress: Math.max(26, Math.round(completed * 82)), status: 'Подготовка кодировщика…' });
+  post({ type: 'progress', progress: Math.max(24, Math.round(completed * 82)), status: 'Подготовка кодировщика…' });
   const textSession = await ort.InferenceSession.create(new Uint8Array(textEncBuf), sessionOpts);
   textEncBuf = null;
   const textInputName = textSession.inputNames[0];
   const textOut = await textSession.run({
-    [textInputName]: new ort.Tensor('int64', inputIds, [1, 77]),
+    [textInputName]: buildInputIdsTensor(textSession, textInputName, inputIds),
   });
   const encHiddenName = textSession.outputNames[0];
   const encHidden = textOut[encHiddenName];
+  const encDims = Array.isArray(encHidden.dims) && encHidden.dims.length === 3
+    ? (encHidden.dims as number[])
+    : [1, 77, cfg.hiddenDim];
   const encData = new Float32Array(encHidden.data as Float32Array);
   await textSession.release();
 
   // Stage 2: One-step UNet (released before loading VAE decoder).
   let unetBuf: ArrayBuffer | null = await fetchCachedArrayBuffer(
     cache,
-    cfg.baseUrl + cfg.files.unet,
+    cfg.files.unet,
     'UNet',
     reportDownload(weights.unet, 'основная сеть'),
   );
@@ -212,21 +231,22 @@ async function runGenerate(prompt: string, seed: number): Promise<void> {
   const unetOut = await unetSession.run({
     [sName]: new ort.Tensor('float32', scaled, [1, 4, 64, 64]),
     [tName]: buildTimestepTensor(unetSession, tName, cfg.timestep),
-    [eName]: new ort.Tensor('float32', encData, [1, 77, 768]),
+    [eName]: new ort.Tensor('float32', encData, encDims),
   });
   const epsTensor = unetOut[unetSession.outputNames[0]];
   const epsData = new Float32Array(epsTensor.data as Float32Array);
   await unetSession.release();
 
+  const invVaeScale = cfg.vaeScalingFactor !== 1 ? 1 / cfg.vaeScalingFactor : 1;
   const x0 = new Float32Array(latentLen);
   for (let i = 0; i < latentLen; i++) {
-    x0[i] = x[i] - cfg.sigma * epsData[i];
+    x0[i] = (x[i] - cfg.sigma * epsData[i]) * invVaeScale;
   }
 
-  // Stage 3: TAESD VAE decoder -> 512x512 RGBA.
+  // Stage 3: VAE decoder -> 512x512 RGBA.
   let vaeBuf: ArrayBuffer | null = await fetchCachedArrayBuffer(
     cache,
-    cfg.baseUrl + cfg.files.vaeDecoder,
+    cfg.files.vaeDecoder,
     'декодера изображения',
     reportDownload(weights.vaeDecoder, 'декодер'),
   );
@@ -263,7 +283,7 @@ async function runGenerate(prompt: string, seed: number): Promise<void> {
 ctx.onmessage = (ev: MessageEvent<ImageWorkerRequest>) => {
   if (ev.data.type !== 'generate') return;
   const seed = ev.data.seed ?? Math.floor(Math.random() * 0x7fffffff);
-  runGenerate(ev.data.prompt, seed).catch((err) => {
+  runGenerate(ev.data.prompt, seed, ev.data.imageModelId).catch((err) => {
     const message = err instanceof Error ? err.message : String(err);
     post({ type: 'error', message });
   });

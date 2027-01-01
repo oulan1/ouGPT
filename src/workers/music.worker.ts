@@ -1,12 +1,14 @@
 /// <reference lib="webworker" />
 import * as transformers from '@huggingface/transformers';
-import { MODULE_MODELS } from '../config/models';
+import { getMusicSpec, resolveMusicDtype } from '../config/models';
 import { encodeWavPCM16 } from '../core/audio-synth';
 
 export type MusicWorkerRequest = {
   type: 'generate';
   prompt: string;
   durationSec: number;
+  musicModelId?: string;
+  hasShaderF16?: boolean;
 };
 
 export type MusicWorkerResponse =
@@ -42,15 +44,16 @@ function post(msg: MusicWorkerResponse, transfer: Transferable[] = []): void {
 }
 
 async function runGenerate(req: MusicWorkerRequest): Promise<void> {
-  const cfg = MODULE_MODELS.music;
-  post({ type: 'progress', progress: 5, status: 'Загрузка ouGPT Music 1…' });
+  const cfg = getMusicSpec(req.musicModelId);
+  const dtype = resolveMusicDtype(cfg, Boolean(req.hasShaderF16));
+  post({ type: 'progress', progress: 5, status: `Загрузка ${cfg.displayName}…` });
 
   const progress_callback = (info: { status?: string; progress?: number; file?: string }) => {
     if (typeof info.progress === 'number') {
       post({
         type: 'progress',
         progress: Math.min(82, Math.round(info.progress * 0.82)),
-        status: info.file ? `ouGPT Music 1: ${info.file}` : 'Загрузка ouGPT Music 1…',
+        status: info.file ? `${cfg.displayName}: ${info.file}` : `Загрузка ${cfg.displayName}…`,
       });
     }
   };
@@ -62,7 +65,7 @@ async function runGenerate(req: MusicWorkerRequest): Promise<void> {
   }
 
   const model = await loader.from_pretrained(cfg.repoId, {
-    dtype: cfg.dtype,
+    dtype,
     device: 'webgpu',
     progress_callback,
   });

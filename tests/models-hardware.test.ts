@@ -1,9 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { GIB, resolveVariantForProfile } from '../src/config/models';
+import {
+  getImageSpec,
+  getMusicApproxBytes,
+  getMusicSpec,
+  getVisionSpec,
+  GIB,
+  MUSIC_MODELS,
+  resolveMusicDtype,
+  resolveVariantForProfile,
+  TEXT_VARIANTS,
+} from '../src/config/models';
 import { detectHardware } from '../src/core/hardware';
+import { DEFAULT_SETTINGS } from '../src/core/storage';
 
 describe('resolveVariantForProfile & shader-f16 fallback', () => {
-  it('enables all 3 uncensored profiles when shader-f16 is supported', () => {
+  it('enables all 3 uncensored profiles with raised context windows when shader-f16 is supported', () => {
     const mini = resolveVariantForProfile('mini', true);
     const std = resolveVariantForProfile('standard', true);
     const pro = resolveVariantForProfile('pro', true);
@@ -11,25 +22,51 @@ describe('resolveVariantForProfile & shader-f16 fallback', () => {
     expect(mini.enabled).toBe(true);
     expect(mini.variant.quant).toBe('q4f16_1');
     expect(mini.variant.supportsNativeThinking).toBe(false);
-    expect(mini.variant.contextWindowSize).toBe(4096);
-    expect(mini.variant.overrides?.context_window_size).toBe(4096);
+    expect(mini.variant.contextWindowSize).toBe(8192);
+    expect(mini.variant.overrides?.context_window_size).toBe(8192);
 
     expect(std.enabled).toBe(true);
     expect(std.variant.quant).toBe('q4f16_1');
     expect(std.variant.supportsNativeThinking).toBe(true);
-    expect(std.variant.contextWindowSize).toBe(4096);
-    expect(std.variant.overrides?.context_window_size).toBe(4096);
+    expect(std.variant.contextWindowSize).toBe(8192);
+    expect(std.variant.overrides?.context_window_size).toBe(8192);
 
     expect(pro.enabled).toBe(true);
     expect(pro.variant.quant).toBe('q4f16_1');
-    expect(pro.variant.supportsNativeThinking).toBe(false);
-    expect(pro.variant.contextWindowSize).toBe(8192);
-    expect(pro.variant.overrides?.context_window_size).toBe(8192);
-    expect(pro.variant.overrides?.conv_config?.stop_token_ids).toEqual([151645, 151643]);
+    expect(pro.variant.family).toBe('qwen3_5');
+    expect(pro.variant.supportsNativeThinking).toBe(true);
+    expect(pro.variant.contextWindowSize).toBe(16384);
+    expect(pro.variant.overrides?.context_window_size).toBe(16384);
+    expect(pro.variant.overrides?.max_history_size).toBe(1);
+    expect(pro.variant.overrides?.conv_config?.stop_token_ids).toEqual([248046, 248044]);
     expect(pro.variant.overrides?.prefill_chunk_size).toBe(1024);
   });
 
-  it('allows ONLY ouGPT 1 (q4f32_1 uncensored) and blocks Mini/Pro when shader-f16 is missing', () => {
+  it('honors preferredVariantId when compatible and falls back when f16 is missing', () => {
+    const coder = resolveVariantForProfile('standard', true, 'ougpt-1-code-q4f16');
+    expect(coder.enabled).toBe(true);
+    expect(coder.variant.id).toBe('ougpt-1-code-q4f16');
+
+    const pro7b = resolveVariantForProfile('pro', true, 'ougpt-1-pro-7b-q4f16');
+    expect(pro7b.enabled).toBe(true);
+    expect(pro7b.variant.id).toBe('ougpt-1-pro-7b-q4f16');
+
+    // Preferred f16 variant without shader-f16 falls back to f32 standard
+    const fallback = resolveVariantForProfile('standard', false, 'ougpt-1-code-q4f16');
+    expect(fallback.enabled).toBe(true);
+    expect(fallback.variant.quant).toBe('q4f32_1');
+
+    // Explicit f32 Qwen3.5 option works without shader-f16
+    const q35f32 = resolveVariantForProfile('standard', false, 'ougpt-1-lite-f32');
+    expect(q35f32.enabled).toBe(true);
+    expect(q35f32.variant.id).toBe('ougpt-1-lite-f32');
+
+    // Ignore mismatched profile ID
+    const wrongProfile = resolveVariantForProfile('mini', true, 'ougpt-1-pro-7b-q4f16');
+    expect(wrongProfile.variant.id).toBe(TEXT_VARIANTS.mini_f16.id);
+  });
+
+  it('allows ONLY standard f32 variants and blocks Mini/Pro when shader-f16 is missing', () => {
     const mini = resolveVariantForProfile('mini', false);
     const std = resolveVariantForProfile('standard', false);
     const pro = resolveVariantForProfile('pro', false);
@@ -46,6 +83,31 @@ describe('resolveVariantForProfile & shader-f16 fallback', () => {
 
     expect(pro.enabled).toBe(false);
     expect(pro.disabledReason).toContain('shader-f16');
+  });
+
+  it('selects valid MusicGen per-module dtypes and sizes for f16 and non-f16', () => {
+    const v1 = getMusicSpec('music-gen-v1');
+    expect(resolveMusicDtype(v1, true)).toEqual({
+      text_encoder: 'q4f16',
+      decoder_model_merged: 'q4',
+      encodec_decode: 'q4f16',
+    });
+    expect(resolveMusicDtype(v1, false)).toBe('q4');
+    expect(getMusicApproxBytes(v1, true)).toBeLessThan(getMusicApproxBytes(v1, false));
+
+    const v2 = MUSIC_MODELS.find((m) => m.id === 'music-gen-v2')!;
+    expect(resolveMusicDtype(v2, true)).toBe('q4f16');
+    expect(resolveMusicDtype(v2, false)).toBe('q4');
+  });
+
+  it('provides upgraded Vision defaults, dual Image models, and clean DEFAULT_SETTINGS', () => {
+    expect(getVisionSpec('desktop').id).toBe('vision-qwen25-3b');
+    expect(getVisionSpec('mobile').id).toBe('vision-smol-500m');
+    expect(getVisionSpec('desktop', 'vision-qwen35-4b').disableThinking).toBe(true);
+    expect(getImageSpec('image-sdxs-512').vaeScalingFactor).toBe(1);
+    expect(getImageSpec('image-sd-turbo').vaeScalingFactor).toBeCloseTo(0.18215, 5);
+    expect(getImageSpec('image-sd-turbo').hiddenDim).toBe(1024);
+    expect(DEFAULT_SETTINGS.modelDefaults?.musicMode).toBe('synth');
   });
 });
 
