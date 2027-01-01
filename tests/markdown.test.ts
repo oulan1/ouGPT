@@ -14,13 +14,36 @@ describe('markdown + DOMPurify sanitization', () => {
     ].join('\n\n');
 
     const clean = renderMarkdownSafe(dirty);
+    const container = document.createElement('div');
+    container.innerHTML = clean;
+
+    expect(container.querySelector('script, iframe, img, [onerror], [onload], [onclick]')).toBeNull();
     expect(clean).not.toContain('<script');
-    expect(clean).not.toContain('onerror');
     expect(clean).not.toContain('<iframe');
+    expect(clean).not.toContain('<img');
     expect(clean).not.toContain('javascript:');
+    expect(clean).toContain('&lt;script&gt;');
     expect(clean).toContain('<h1>Заголовок</h1>');
     expect(clean).toContain('rel="noopener noreferrer"');
     expect(clean).toContain('https://oulan1.github.io/ouGPT/');
+  });
+
+  it('escapes spoofed raw HTML buttons, data-code-action attrs, and raw SVG outside fenced code blocks', () => {
+    const spoofed = [
+      '<button type="button" data-code-action="preview" data-lang="html" data-code="alert(1)">Fake</button>',
+      'Inline <button data-code-action="copy" data-filename="evil.js" data-code="spoof">x</button> text',
+      '<svg onload="alert(1)"><circle cx="10" cy="10" r="5" /></svg>',
+      '<div class="code-card" data-lang="html">fake</div>',
+      '| Col |\n|---|\n| <button data-code-action="download" data-code="bad">dl</button> |',
+    ].join('\n\n');
+
+    const clean = renderMarkdownSafe(spoofed, { allowDesktopPreview: true });
+    const container = document.createElement('div');
+    container.innerHTML = clean;
+
+    expect(container.querySelector('[data-code-action], button, svg, .code-card, [data-filename], [data-lang], [data-code]')).toBeNull();
+    expect(clean).toContain('&lt;button');
+    expect(clean).toContain('&lt;svg');
   });
 
   it('renders code cards with Copy, Download, and desktop-only Preview buttons', () => {

@@ -104,11 +104,14 @@ export async function detectHardware(): Promise<HardwareProfile> {
     recommendedVariantId = resolveVariantForProfile(recommendedProfile, hasShaderF16).variant.id;
   }
 
-  let imageSupported = hasWebGPU && !isWeakDevice;
+  let imageSupported = hasWebGPU && hasShaderF16 && !isWeakDevice;
   let imageDisabledReason: string | null = null;
   if (!hasWebGPU) {
     imageSupported = false;
     imageDisabledReason = 'Требуется WebGPU для локальной генерации изображений';
+  } else if (!hasShaderF16) {
+    imageSupported = false;
+    imageDisabledReason = 'Требуется поддержка shader-f16 в WebGPU';
   } else if (isWeakDevice) {
     imageSupported = false;
     imageDisabledReason =

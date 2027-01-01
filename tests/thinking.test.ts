@@ -65,4 +65,51 @@ describe('thinking stream parser & stripper', () => {
     expect(res.content).toBe('12');
     expect(res.isThinking).toBe(false);
   });
+
+  it('ignores literal <think> and </think> inside markdown fenced code blocks', () => {
+    const fenced = 'Пример:\n```xml\n<think>\nвнутри кода\n</think>\n```\nГотово.';
+    expect(parseThinkStream(fenced)).toEqual({
+      thinking: '',
+      content: fenced,
+      isThinking: false,
+      hasThinkBlock: false,
+    });
+    expect(stripThinkingBlocks(fenced)).toBe(fenced);
+
+    const streamingUnclosed = '```html\n<think>не закрыто\n<thi';
+    expect(parseThinkStream(streamingUnclosed)).toEqual({
+      thinking: '',
+      content: streamingUnclosed,
+      isThinking: false,
+      hasThinkBlock: false,
+    });
+
+    const mixed =
+      '<think>План 1</think>\n```md\n<think>пример</think>\n```\n<think>План 2</think>Итог.';
+    expect(parseThinkStream(mixed)).toEqual({
+      thinking: 'План 1План 2',
+      content: '```md\n<think>пример</think>\n```\nИтог.',
+      isThinking: false,
+      hasThinkBlock: true,
+    });
+    expect(stripThinkingBlocks(mixed)).toBe('```md\n<think>пример</think>\n```\nИтог.');
+
+    const nestedFourTicks = '````md\n```\n<think>inside 4</think>\n```\n````\nТекст <think>обрыв';
+    expect(stripThinkingBlocks(nestedFourTicks)).toBe(
+      '````md\n```\n<think>inside 4</think>\n```\n````\nТекст',
+    );
+
+    const sameLine = '```<think>``` после <think>мысль</think>ответ';
+    expect(parseThinkStream(sameLine)).toEqual({
+      thinking: 'мысль',
+      content: '```<think>``` после ответ',
+      isThinking: false,
+      hasThinkBlock: true,
+    });
+  });
+
+  it('preserves trailing partial tag text in stripThinkingBlocks', () => {
+    expect(stripThinkingBlocks('Ответ <thi')).toBe('Ответ <thi');
+    expect(stripThinkingBlocks('a < b')).toBe('a < b');
+  });
 });

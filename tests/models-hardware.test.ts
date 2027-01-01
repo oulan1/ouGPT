@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { resolveVariantForProfile } from '../src/config/models';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { GIB, resolveVariantForProfile } from '../src/config/models';
+import { detectHardware } from '../src/core/hardware';
 
 describe('resolveVariantForProfile & shader-f16 fallback', () => {
   it('enables all 3 uncensored profiles when shader-f16 is supported', () => {
@@ -45,5 +46,60 @@ describe('resolveVariantForProfile & shader-f16 fallback', () => {
 
     expect(pro.enabled).toBe(false);
     expect(pro.disabledReason).toContain('shader-f16');
+  });
+});
+
+describe('detectHardware imageSupported gating', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function stubDesktopEnv(options: { hasWebGPU: boolean; hasShaderF16: boolean; maxBufferSize?: number }) {
+    vi.stubGlobal('window', {
+      matchMedia: () => ({ matches: false }),
+      screen: { width: 1920 },
+      innerWidth: 1440,
+    });
+    const gpu = options.hasWebGPU
+      ? {
+          requestAdapter: async () => ({
+            features: new Set(options.hasShaderF16 ? ['shader-f16'] : []),
+            limits: { maxBufferSize: options.maxBufferSize ?? 2 * GIB },
+            info: { vendor: 'nvidia', architecture: 'ada', description: 'RTX 4070', device: '' },
+          }),
+        }
+      : undefined;
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0',
+      deviceMemory: 16,
+      ...(gpu ? { gpu } : {}),
+    });
+  }
+
+  it('disables ouGPT Image 1 when WebGPU lacks shader-f16 even on strong desktop', async () => {
+    stubDesktopEnv({ hasWebGPU: true, hasShaderF16: false });
+    const hw = await detectHardware();
+    expect(hw.hasWebGPU).toBe(true);
+    expect(hw.hasShaderF16).toBe(false);
+    expect(hw.isWeakDevice).toBe(false);
+    expect(hw.imageSupported).toBe(false);
+    expect(hw.imageDisabledReason).toBe('Требуется поддержка shader-f16 в WebGPU');
+    expect(hw.recommendedProfile).toBe('standard');
+  });
+
+  it('enables ouGPT Image 1 on strong desktop with WebGPU and shader-f16', async () => {
+    stubDesktopEnv({ hasWebGPU: true, hasShaderF16: true });
+    const hw = await detectHardware();
+    expect(hw.hasWebGPU).toBe(true);
+    expect(hw.hasShaderF16).toBe(true);
+    expect(hw.imageSupported).toBe(true);
+    expect(hw.imageDisabledReason).toBeNull();
+  });
+
+  it('disables ouGPT Image 1 when WebGPU is unavailable', async () => {
+    stubDesktopEnv({ hasWebGPU: false, hasShaderF16: false });
+    const hw = await detectHardware();
+    expect(hw.imageSupported).toBe(false);
+    expect(hw.imageDisabledReason).toContain('WebGPU');
   });
 });

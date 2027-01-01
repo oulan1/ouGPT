@@ -158,6 +158,14 @@ button:disabled {
   text-overflow: ellipsis;
 }
 
+.topbar-title.is-brand-fallback {
+  display: none;
+}
+
+.app-shell.sidebar-is-collapsed .topbar-title.is-brand-fallback {
+  display: inline;
+}
+
 button.topbar-expand-btn {
   display: none;
 }
@@ -2403,6 +2411,10 @@ button.topbar-expand-btn {
 
   button.topbar-expand-btn {
     display: inline-flex;
+  }
+
+  .topbar-title.is-brand-fallback {
+    display: inline;
   }
 
   .app-shell:not(.sidebar-is-collapsed) .sidebar-backdrop {

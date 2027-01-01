@@ -140,7 +140,9 @@ export class AppShell {
     this.composer.render(state);
 
     const activeChat = state.chats.find((c) => c.id === state.activeChatId);
-    this.topbarTitleEl.textContent = activeChat ? activeChat.title : 'ouGPT';
+    const activeTitle = activeChat?.title?.trim() ?? '';
+    this.topbarTitleEl.textContent = activeTitle || 'ouGPT';
+    this.topbarTitleEl.classList.toggle('is-brand-fallback', !activeTitle);
     this.topbarNetBadge.hidden = state.online;
   }
 
@@ -829,6 +831,11 @@ export class AppShell {
     };
 
     try {
+      // Avoid collision with a background autoTitleChat completeOnce() call.
+      await this.llm.waitUntilIdle(3500);
+      if (signal.aborted) {
+        throw new DOMException('Генерация изображения остановлена.', 'AbortError');
+      }
       const media = await generateImageWithOuImage({
         prompt,
         activeVariant,
@@ -974,6 +981,11 @@ export class AppShell {
     };
 
     try {
+      // Avoid collision with a background autoTitleChat completeOnce() call.
+      await this.llm.waitUntilIdle(3500);
+      if (signal.aborted) {
+        throw new DOMException('Генерация музыки остановлена.', 'AbortError');
+      }
       const res =
         mode === 'synth'
           ? await generateMusicWithSynth({

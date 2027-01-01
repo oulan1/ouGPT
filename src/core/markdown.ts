@@ -53,6 +53,9 @@ function createMarkdownInstance(allowDesktopPreview: boolean): Marked {
 
   instance.use({
     renderer: {
+      html({ text }) {
+        return escapeHtml(text);
+      },
       code({ text, lang }) {
         codeBlockIdx++;
         const { html, langLabel, normLang } = highlightCode(text, lang);
