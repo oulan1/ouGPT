@@ -109,6 +109,9 @@ export interface HardwareProfile {
   hasWebGPU: boolean;
   hasShaderF16: boolean;
   maxBufferSize: number;
+  maxStorageBufferBindingSize?: number;
+  maxStorageBuffersPerShaderStage?: number;
+  webgpuUnsupportedReason?: string | null;
   deviceMemoryGB: number | null;
   adapterLabel: string;
   adapterVendor: string;

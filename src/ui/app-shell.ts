@@ -1,4 +1,5 @@
 import {
+  getEffectiveContextWindow,
   getImageSpec,
   getMusicApproxBytes,
   getMusicSpec,
@@ -279,7 +280,12 @@ export class AppShell {
   private async selectProfile(profileId: ModelProfileId): Promise<void> {
     const st = this.store.get();
     const pref = getPreferredVariantIdForProfile(profileId, st.settings);
-    const resolved = resolveVariantForProfile(profileId, st.hardware.hasShaderF16, pref);
+    const resolved = resolveVariantForProfile(
+      profileId,
+      st.hardware.hasShaderF16,
+      pref,
+      st.hardware.deviceKind,
+    );
     if (!resolved.enabled) {
       showToast(resolved.disabledReason ?? 'Профиль недоступен на этом устройстве.', 'warning');
       return;
@@ -306,9 +312,10 @@ export class AppShell {
       'standard',
       st.hardware.hasShaderF16,
       getPreferredVariantIdForProfile('standard', st.settings),
+      st.hardware.deviceKind,
     ).enabled
       ? 'standard'
-      : (st.hardware.recommendedProfile ?? 'standard');
+      : (st.hardware.recommendedProfile ?? 'mini');
     const nextSettings = {
       ...st.settings,
       selectedProfile: targetProfile,
@@ -376,9 +383,14 @@ export class AppShell {
       profileId,
       st.hardware.hasShaderF16,
       pref,
+      st.hardware.deviceKind,
     );
     if (!enabled) {
       showToast(disabledReason ?? 'Модель недоступна.', 'warning');
+      return false;
+    }
+    if (st.hardware.webgpuUnsupportedReason) {
+      this.showMobileLaunchError(variant.optionLabel, st.hardware.webgpuUnsupportedReason, null);
       return false;
     }
     if (this.activeInstallIds.has(variant.id)) return false;
@@ -397,17 +409,21 @@ export class AppShell {
     });
 
     try {
-      await this.llm.load(variant, (report) => {
-        const pct = Math.max(0, Math.min(100, Math.round(report.progress * 100)));
-        const cleanText = report.text
-          ? report.text.replace(/\bMB\b/g, 'MiB').replace(/\bGB\b/g, 'GiB').slice(0, 62)
-          : `Загрузка ${formatBytes(variant.weightsBytes)}…`;
-        this.store.setModelDownload(variant.id, {
-          status: 'downloading',
-          progress: pct,
-          text: cleanText,
-        });
-      });
+      await this.llm.load(
+        variant,
+        (report) => {
+          const pct = Math.max(0, Math.min(100, Math.round(report.progress * 100)));
+          const cleanText = report.text
+            ? report.text.replace(/\bMB\b/g, 'MiB').replace(/\bGB\b/g, 'GiB').slice(0, 62)
+            : `Загрузка ${formatBytes(variant.weightsBytes)}…`;
+          this.store.setModelDownload(variant.id, {
+            status: 'downloading',
+            progress: pct,
+            text: cleanText,
+          });
+        },
+        { deviceKind: st.hardware.deviceKind },
+      );
 
       this.vram.rememberVariant(variant);
       const nextCached = new Set(this.store.get().cachedVariantIds);
@@ -441,10 +457,73 @@ export class AppShell {
         text: '',
         error: msg,
       });
-      showToast(`Ошибка загрузки ${variant.displayName}: ${msg}`, 'error', 5200);
+      const fallbackVariant = this.pickLighterFallbackVariant(variant.id);
+      if (st.hardware.deviceKind === 'mobile' || fallbackVariant) {
+        this.showMobileLaunchError(variant.optionLabel, msg, fallbackVariant);
+      } else {
+        showToast(`Ошибка загрузки ${variant.displayName}: ${msg}`, 'error', 6200);
+      }
       return false;
     } finally {
       this.activeInstallIds.delete(variant.id);
+    }
+  }
+
+  private pickLighterFallbackVariant(failedVariantId: string) {
+    const st = this.store.get();
+    const target = st.hardware.hasShaderF16
+      ? TEXT_VARIANTS.mini_dolphin_05b_f16
+      : TEXT_VARIANTS.mini_05b_f32;
+    if (failedVariantId === target.id) return null;
+    if (st.hardware.deviceKind === 'mobile' || failedVariantId === TEXT_VARIANTS.mini_f16.id) {
+      return target;
+    }
+    return null;
+  }
+
+  private showMobileLaunchError(
+    failedLabel: string,
+    errorMessage: string,
+    fallbackVariant: typeof TEXT_VARIANTS.mini_dolphin_05b_f16 | null,
+  ): void {
+    const handle = openModal({
+      title: `Не удалось запустить ${failedLabel}`,
+      subtitle: 'Браузер сообщил об ошибке WebGPU или нехватке памяти',
+      size: 'sm',
+    });
+    const fallbackBtn = fallbackVariant
+      ? `<button type="button" class="btn btn--primary" id="err-try-lite">Переключиться на ${escapeHtml(fallbackVariant.optionLabel)} (${formatBytes(fallbackVariant.weightsBytes)})</button>`
+      : '';
+    handle.body.innerHTML = `
+      <div class="modal-form">
+        <p class="field-hint" style="color:#fca5a5;word-break:break-word;">${escapeHtml(errorMessage)}</p>
+        <p class="field-hint">
+          На смартфонах вкладка браузера обычно ограничена ~1–1.5 GiB памяти WebGPU.
+          Закройте лишние вкладки или выберите сверхлёгкую модель (~265 MiB) в разделе «Настройки → Модели».
+        </p>
+        <div class="modal-actions modal-actions--end">
+          <button type="button" class="btn btn--ghost" data-act="close">Закрыть</button>
+          ${fallbackBtn}
+        </div>
+      </div>
+    `;
+    handle.body.querySelector('[data-act="close"]')?.addEventListener('click', () => handle.close());
+    if (fallbackVariant) {
+      handle.body.querySelector('#err-try-lite')?.addEventListener('click', async () => {
+        handle.close();
+        const cur = this.store.get();
+        const nextSettings = {
+          ...cur.settings,
+          selectedProfile: 'mini' as ModelProfileId,
+          modelDefaults: {
+            ...cur.settings.modelDefaults,
+            miniVariantId: fallbackVariant.id,
+          },
+        };
+        await saveSettings(nextSettings);
+        this.store.update({ settings: nextSettings });
+        await this.installProfile('mini');
+      });
     }
   }
 
@@ -459,9 +538,14 @@ export class AppShell {
       st.settings.selectedProfile,
       st.hardware.hasShaderF16,
       pref,
+      st.hardware.deviceKind,
     );
     if (!enabled) {
       showToast(disabledReason ?? 'Выбранный профиль недоступен.', 'warning');
+      return null;
+    }
+    if (st.hardware.webgpuUnsupportedReason) {
+      this.showMobileLaunchError(variant.optionLabel, st.hardware.webgpuUnsupportedReason, null);
       return null;
     }
 
@@ -484,16 +568,26 @@ export class AppShell {
     // Fast restore from local cache
     this.store.update({ moduleBusyText: `Запуск ${variant.displayName} из кэша…` });
     try {
-      await this.llm.load(variant, (r) => {
-        this.store.update({
-          moduleBusyText: `Запуск ${variant.displayName}: ${Math.round(r.progress * 100)}%`,
-        });
-      });
+      await this.llm.load(
+        variant,
+        (r) => {
+          this.store.update({
+            moduleBusyText: `Запуск ${variant.displayName}: ${Math.round(r.progress * 100)}%`,
+          });
+        },
+        { deviceKind: st.hardware.deviceKind },
+      );
       this.vram.rememberVariant(variant);
       this.store.update({ loadedVariantId: variant.id });
       return variant;
     } catch (err) {
-      showToast(`Не удалось запустить ${variant.displayName}: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      const msg = err instanceof Error ? err.message : String(err);
+      const fallbackVariant = this.pickLighterFallbackVariant(variant.id);
+      if (st.hardware.deviceKind === 'mobile' || fallbackVariant) {
+        this.showMobileLaunchError(variant.optionLabel, msg, fallbackVariant);
+      } else {
+        showToast(`Не удалось запустить ${variant.displayName}: ${msg}`, 'error');
+      }
       return null;
     } finally {
       this.store.update({ moduleBusyText: null });
@@ -723,9 +817,11 @@ export class AppShell {
       const reasonMeta = REASONING_META[reasoningLevel];
       const isMobile = curState.hardware.deviceKind === 'mobile';
       const desiredMaxTokens = isMobile ? reasonMeta.maxTokensMobile : reasonMeta.maxTokensDesktop;
-      const devicePromptCap = isMobile
-        ? Math.min(variant.contextWindowSize, 6144)
-        : variant.contextWindowSize;
+      const devicePromptCap = getEffectiveContextWindow(
+        variant,
+        curState.hardware.deviceKind,
+        this.llm.isCompactContextActive(),
+      );
       const minOutputReserve = Math.min(desiredMaxTokens, Math.max(1024, Math.floor(devicePromptCap * 0.3)));
       const effectivePromptBudget = Math.max(512, devicePromptCap - minOutputReserve);
 

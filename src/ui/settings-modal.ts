@@ -239,12 +239,15 @@ export function openSettingsModal(params: {
         <div class="hw-title">${icons.cpu(15)}<span>Оборудование браузера</span></div>
         <div class="hw-grid">
           <div><span class="hw-k">Устройство</span><span class="hw-v">${st.hardware.deviceKind === 'mobile' ? 'Смартфон / планшет' : 'ПК / ноутбук'}</span></div>
-          <div><span class="hw-k">WebGPU</span><span class="hw-v">${st.hardware.hasWebGPU ? 'Поддерживается' : 'Не найден'}</span></div>
+          <div><span class="hw-k">WebGPU</span><span class="hw-v">${st.hardware.hasWebGPU ? (st.hardware.webgpuUnsupportedReason ? 'Ограничен' : 'Поддерживается') : 'Не найден'}</span></div>
           <div><span class="hw-k">shader-f16</span><span class="hw-v">${st.hardware.hasShaderF16 ? 'Да' : 'Нет (режим f32)'}</span></div>
           <div><span class="hw-k">Макс. буфер</span><span class="hw-v">${st.hardware.maxBufferSize ? formatBytes(st.hardware.maxBufferSize) : '—'}</span></div>
+          <div><span class="hw-k">Storage bind</span><span class="hw-v">${st.hardware.maxStorageBufferBindingSize ? formatBytes(st.hardware.maxStorageBufferBindingSize) : '—'}</span></div>
+          <div><span class="hw-k">Buffers/stage</span><span class="hw-v">${st.hardware.maxStorageBuffersPerShaderStage ? String(st.hardware.maxStorageBuffersPerShaderStage) : '—'}</span></div>
           <div><span class="hw-k">ОЗУ (hint)</span><span class="hw-v">${st.hardware.deviceMemoryGB ? `${st.hardware.deviceMemoryGB} GiB` : '—'}</span></div>
           <div><span class="hw-k">Адаптер</span><span class="hw-v">${escapeHtml(st.hardware.adapterLabel)}</span></div>
         </div>
+        ${st.hardware.webgpuUnsupportedReason ? `<p class="field-hint" style="color:#f59e0b;margin-top:8px;">${escapeHtml(st.hardware.webgpuUnsupportedReason)}</p>` : ''}
       </div>
 
       <div class="storage-summary" id="set-storage-summary">

@@ -37,6 +37,78 @@ export const TEXT_VARIANTS: Record<string, TextModelVariant> = {
     description: 'Компактная и быстрая модель для смартфонов и лёгких ноутбуков',
     overrides: {
       context_window_size: 8192,
+      prefill_chunk_size: 1024,
+    },
+  },
+  mini_dolphin_05b_f16: {
+    id: 'ougpt-1-lite-q4f16',
+    profileId: 'mini',
+    displayName: 'ouGPT 1 Mini',
+    optionLabel: 'ouGPT 1 Lite',
+    shortHint: 'сверхлёгкая · для любых телефонов · без цензуры',
+    family: 'qwen2',
+    quant: 'q4f16_1',
+    requiresF16: true,
+    supportsNativeThinking: false,
+    modelUrl: 'https://huggingface.co/Jay0628/Dolphin3.0-Qwen2.5-0.5B-MLC-q4f16_1',
+    modelLibUrl: `${WASM_BASE}Qwen2-0.5B-Instruct-q4f16_1_cs1k-webgpu.wasm`,
+    weightsBytes: Math.round(265.1 * MIB),
+    vramGB: 0.92,
+    contextWindowSize: 4096,
+    description: 'Самая лёгкая модель (~0.92 GiB VRAM) для смартфонов с ограниченной памятью',
+    overrides: {
+      context_window_size: 4096,
+      prefill_chunk_size: 1024,
+      conv_config: {
+        stop_token_ids: [151645, 151643],
+        stop_str: ['<|im_end|>', '<|endoftext|>'],
+      },
+    },
+  },
+  mini_qwen3_06b_f16: {
+    id: 'ougpt-1-lite-think-q4f16',
+    profileId: 'mini',
+    displayName: 'ouGPT 1 Mini',
+    optionLabel: 'ouGPT 1 Lite Think',
+    shortHint: 'очень лёгкая · размышления · без цензуры',
+    family: 'qwen3',
+    quant: 'q4f16_1',
+    requiresF16: true,
+    supportsNativeThinking: true,
+    modelUrl: 'https://huggingface.co/Jay0628/Qwen3-0.6B-abliterated-MLC-q4f16_1',
+    modelLibUrl: `${WASM_BASE}Qwen3-0.6B-q4f16_1_cs1k-webgpu.wasm`,
+    weightsBytes: Math.round(319.8 * MIB),
+    vramGB: 1.37,
+    contextWindowSize: 4096,
+    description: 'Ультралёгкая модель с нативным размышлением для смартфонов',
+    overrides: {
+      context_window_size: 4096,
+      prefill_chunk_size: 1024,
+      conv_config: {
+        stop_token_ids: [151645, 151643],
+        stop_str: ['<|im_end|>', '<|endoftext|>'],
+      },
+    },
+  },
+  mini_05b_f32: {
+    id: 'ougpt-1-lite-q4f32',
+    profileId: 'mini',
+    displayName: 'ouGPT 1 Mini',
+    optionLabel: 'ouGPT 1 Lite (f32)',
+    shortHint: 'без shader-f16 · для телефонов',
+    family: 'qwen2',
+    quant: 'q4f32_1',
+    requiresF16: false,
+    supportsNativeThinking: false,
+    modelUrl: 'https://huggingface.co/mlc-ai/Qwen2.5-0.5B-Instruct-q4f32_1-MLC',
+    modelLibUrl: `${WASM_BASE}Qwen2-0.5B-Instruct-q4f32_1_cs1k-webgpu.wasm`,
+    weightsBytes: Math.round(265.1 * MIB),
+    vramGB: 1.04,
+    contextWindowSize: 4096,
+    description: 'Совместимая сверхлёгкая модель (~1.04 GiB VRAM) для телефонов без shader-f16',
+    overrides: {
+      context_window_size: 4096,
+      prefill_chunk_size: 1024,
     },
   },
   mini_qwen35_2b_f16: {
@@ -110,6 +182,7 @@ export const TEXT_VARIANTS: Record<string, TextModelVariant> = {
     description: 'Сбалансированная модель с нативным режимом размышлений',
     overrides: {
       context_window_size: 8192,
+      prefill_chunk_size: 1024,
     },
   },
   standard_f32: {
@@ -130,6 +203,7 @@ export const TEXT_VARIANTS: Record<string, TextModelVariant> = {
     description: 'Совместимый режим без shader-f16 (~4.33 GiB VRAM)',
     overrides: {
       context_window_size: 4096,
+      prefill_chunk_size: 1024,
     },
   },
   standard_coder_3b_f16: {
@@ -336,6 +410,7 @@ export function resolveVariantForProfile(
   profileId: ModelProfileId,
   hasShaderF16: boolean,
   preferredVariantId?: string | null,
+  deviceKind: DeviceKind = 'desktop',
 ): { variant: TextModelVariant; enabled: boolean; disabledReason: string | null } {
   const preferred = getTextVariantById(preferredVariantId);
 
@@ -345,6 +420,9 @@ export function resolveVariantForProfile(
     }
     if (profileId === 'standard') {
       return { variant: TEXT_VARIANTS.standard_f32, enabled: true, disabledReason: null };
+    }
+    if (profileId === 'mini' && deviceKind === 'mobile') {
+      return { variant: TEXT_VARIANTS.mini_05b_f32, enabled: true, disabledReason: null };
     }
     const base =
       preferred && preferred.profileId === profileId
@@ -371,6 +449,18 @@ export function resolveVariantForProfile(
     case 'pro':
       return { variant: TEXT_VARIANTS.pro_f16, enabled: true, disabledReason: null };
   }
+}
+
+export function getEffectiveContextWindow(
+  variant: TextModelVariant,
+  deviceKind: DeviceKind,
+  compactMobileContext = false,
+): number {
+  if (deviceKind === 'mobile') {
+    const cap = compactMobileContext ? 2048 : 4096;
+    return Math.min(variant.contextWindowSize, cap);
+  }
+  return variant.contextWindowSize;
 }
 
 export const VISION_MODELS: VisionModelSpec[] = [

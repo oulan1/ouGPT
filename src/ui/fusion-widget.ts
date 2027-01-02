@@ -376,7 +376,12 @@ export class FusionWidget {
     if (!this.lastState) return;
     const target = PROFILE_ORDER[Math.max(0, Math.min(2, idx))];
     const preferred = getPreferredVariantIdForProfile(target, this.lastState.settings);
-    const resolved = resolveVariantForProfile(target, this.lastState.hardware.hasShaderF16, preferred);
+    const resolved = resolveVariantForProfile(
+      target,
+      this.lastState.hardware.hasShaderF16,
+      preferred,
+      this.lastState.hardware.deviceKind,
+    );
     if (!this.lastState.hardware.hasWebGPU || !resolved.enabled) {
       this.modelHintEl.hidden = false;
       this.modelHintEl.textContent = !this.lastState.hardware.hasWebGPU
@@ -526,7 +531,7 @@ export class FusionWidget {
     if (!this.lastState) return;
     const { settings, cachedVariantIds, subscription, hardware } = this.lastState;
     const proPref = getPreferredVariantIdForProfile('pro', settings);
-    const proResolved = resolveVariantForProfile('pro', hardware.hasShaderF16, proPref);
+    const proResolved = resolveVariantForProfile('pro', hardware.hasShaderF16, proPref, hardware.deviceKind);
     const proInstalled = proResolved.enabled && cachedVariantIds.has(proResolved.variant.id);
     const infUnlocked = subscription.plan === 'infinity';
 
@@ -561,7 +566,12 @@ export class FusionWidget {
   private renderModelAction(state: AppState): void {
     const profileId = state.settings.selectedProfile;
     const preferred = getPreferredVariantIdForProfile(profileId, state.settings);
-    const resolved = resolveVariantForProfile(profileId, state.hardware.hasShaderF16, preferred);
+    const resolved = resolveVariantForProfile(
+      profileId,
+      state.hardware.hasShaderF16,
+      preferred,
+      state.hardware.deviceKind,
+    );
     const { variant, enabled, disabledReason } = resolved;
     const isCached = state.cachedVariantIds.has(variant.id);
     const dl = state.modelDownloads[variant.id];
@@ -570,6 +580,9 @@ export class FusionWidget {
     if (!state.hardware.hasWebGPU) {
       this.modelHintEl.hidden = false;
       this.modelHintEl.textContent = 'WebGPU не обнаружен';
+    } else if (state.hardware.webgpuUnsupportedReason) {
+      this.modelHintEl.hidden = false;
+      this.modelHintEl.textContent = state.hardware.webgpuUnsupportedReason;
     } else if (!enabled && disabledReason) {
       this.modelHintEl.hidden = false;
       this.modelHintEl.textContent = disabledReason;
@@ -639,13 +652,23 @@ export class FusionWidget {
     this.reasonTrack.setAttribute('aria-valuetext', REASONING_DISPLAY[settings.reasoningLevel]);
 
     const pref = getPreferredVariantIdForProfile(settings.selectedProfile, settings);
-    const activeVariant = resolveVariantForProfile(settings.selectedProfile, hardware.hasShaderF16, pref).variant;
+    const activeVariant = resolveVariantForProfile(
+      settings.selectedProfile,
+      hardware.hasShaderF16,
+      pref,
+      hardware.deviceKind,
+    ).variant;
     this.modelValueEl.textContent = activeVariant.displayName;
     this.reasonValueEl.textContent = REASONING_DISPLAY[settings.reasoningLevel];
 
     this.modelStops.forEach((dot, i) => {
       const pId = PROFILE_ORDER[i];
-      const pRes = resolveVariantForProfile(pId, hardware.hasShaderF16, getPreferredVariantIdForProfile(pId, settings));
+      const pRes = resolveVariantForProfile(
+        pId,
+        hardware.hasShaderF16,
+        getPreferredVariantIdForProfile(pId, settings),
+        hardware.deviceKind,
+      );
       dot.classList.toggle('is-active', i <= modelIdx);
       dot.classList.toggle('is-current', i === modelIdx);
       dot.classList.toggle('is-disabled', !hardware.hasWebGPU || !pRes.enabled);
@@ -666,7 +689,7 @@ export class FusionWidget {
     this.renderModelAction(state);
 
     const proPref = getPreferredVariantIdForProfile('pro', settings);
-    const proRes = resolveVariantForProfile('pro', hardware.hasShaderF16, proPref);
+    const proRes = resolveVariantForProfile('pro', hardware.hasShaderF16, proPref, hardware.deviceKind);
     const proInstalled = proRes.enabled && cachedVariantIds.has(proRes.variant.id);
     const canFuse = isOuMaxCombo({
       profile: settings.selectedProfile,

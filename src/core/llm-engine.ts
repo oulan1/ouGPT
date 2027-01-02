@@ -6,9 +6,21 @@ import {
   type MLCEngineInterface,
   type ModelRecord,
 } from '@mlc-ai/web-llm';
-import { TEXT_VARIANTS } from '../config/models';
+import { getEffectiveContextWindow, TEXT_VARIANTS } from '../config/models';
 import type { LLMMessage } from './context';
-import type { TextModelVariant } from '../types';
+import type { DeviceKind, TextModelVariant } from '../types';
+
+export interface LoadEngineOptions {
+  deviceKind?: DeviceKind;
+  compactMobileContext?: boolean;
+}
+
+export function isGpuMemoryError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return /out of memory|oom|device.?lost|allocation|arraybuffer|buffer.?size|quota|memory|abort|failed to create|context/i.test(
+    msg,
+  );
+}
 
 export interface StreamChatResult {
   text: string;
@@ -131,16 +143,32 @@ export function detectRepetitionLoop(raw: string): RepetitionCheck {
   return { detected: false, trimmed: raw };
 }
 
-export function buildWebLLMAppConfig(): AppConfig {
-  const model_list: ModelRecord[] = Object.values(TEXT_VARIANTS).map((v) => ({
-    model: v.modelUrl,
-    model_id: v.id,
-    model_lib: v.modelLibUrl,
-    vram_required_MB: Math.round(v.vramGB * 1024),
-    low_resource_required: v.profileId === 'mini',
-    required_features: v.requiresF16 ? ['shader-f16'] : undefined,
-    overrides: v.overrides as ChatOptions | undefined,
-  }));
+export function buildWebLLMAppConfig(options?: LoadEngineOptions): AppConfig {
+  const isMobile = options?.deviceKind === 'mobile';
+  const compact = Boolean(options?.compactMobileContext);
+
+  const model_list: ModelRecord[] = Object.values(TEXT_VARIANTS).map((v) => {
+    const effCtx = isMobile ? getEffectiveContextWindow(v, 'mobile', compact) : v.contextWindowSize;
+    const overrides = {
+      ...(v.overrides ?? {}),
+      context_window_size: effCtx,
+      prefill_chunk_size: Math.min(v.overrides?.prefill_chunk_size ?? 1024, 1024),
+    } as ChatOptions;
+    const vramMB =
+      isMobile && effCtx < v.contextWindowSize
+        ? Math.max(700, Math.round(v.vramGB * 1024 * (compact ? 0.86 : 0.92)))
+        : Math.round(v.vramGB * 1024);
+
+    return {
+      model: v.modelUrl,
+      model_id: v.id,
+      model_lib: v.modelLibUrl,
+      vram_required_MB: vramMB,
+      low_resource_required: v.profileId === 'mini' || isMobile,
+      required_features: v.requiresF16 ? ['shader-f16'] : undefined,
+      overrides,
+    };
+  });
 
   return {
     model_list,
@@ -153,11 +181,17 @@ export class LocalLLMEngine {
   private loadedVariantId: string | null = null;
   private busy = false;
   private appConfig: AppConfig = buildWebLLMAppConfig();
+  private lastLoadOptions: LoadEngineOptions = {};
+  private compactContextActive = false;
 
   private pendingIdleResolvers: Array<() => void> = [];
 
   getLoadedVariantId(): string | null {
     return this.loadedVariantId;
+  }
+
+  isCompactContextActive(): boolean {
+    return this.compactContextActive;
   }
 
   isLoaded(): boolean {
@@ -197,7 +231,11 @@ export class LocalLLMEngine {
   async load(
     variant: TextModelVariant,
     onProgress?: (report: InitProgressReport) => void,
+    options?: LoadEngineOptions,
   ): Promise<void> {
+    const effectiveOpts: LoadEngineOptions = options ?? this.lastLoadOptions;
+    this.lastLoadOptions = effectiveOpts;
+
     if (this.engine && this.loadedVariantId === variant.id) {
       onProgress?.({ progress: 1, timeElapsed: 0, text: `${variant.displayName} готов` });
       return;
@@ -207,14 +245,38 @@ export class LocalLLMEngine {
       await this.unload();
     }
 
-    const engine = await CreateMLCEngine(variant.id, {
-      appConfig: this.appConfig,
-      initProgressCallback: (report) => {
-        onProgress?.(report);
-      },
-    });
-    this.engine = engine;
-    this.loadedVariantId = variant.id;
+    const runCreate = async (opts: LoadEngineOptions) => {
+      this.appConfig = buildWebLLMAppConfig(opts);
+      const eng = await CreateMLCEngine(variant.id, {
+        appConfig: this.appConfig,
+        initProgressCallback: (report) => {
+          onProgress?.(report);
+        },
+      });
+      this.engine = eng;
+      this.loadedVariantId = variant.id;
+      this.compactContextActive = Boolean(opts.deviceKind === 'mobile' && opts.compactMobileContext);
+    };
+
+    try {
+      await runCreate(effectiveOpts);
+    } catch (err) {
+      // On mobile GPUs, automatically retry once with a compact 2K context window on memory/init failure.
+      if (
+        effectiveOpts.deviceKind === 'mobile' &&
+        !effectiveOpts.compactMobileContext &&
+        isGpuMemoryError(err)
+      ) {
+        onProgress?.({
+          progress: 0.05,
+          timeElapsed: 0,
+          text: 'Повторный запуск с экономичным окном памяти (2K)…',
+        });
+        await runCreate({ ...effectiveOpts, compactMobileContext: true });
+        return;
+      }
+      throw err;
+    }
   }
 
   async unload(): Promise<void> {

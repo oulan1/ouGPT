@@ -1,5 +1,10 @@
-import { GIB, MIB, resolveVariantForProfile } from '../config/models';
+import { GIB, MIB, resolveVariantForProfile, TEXT_VARIANTS } from '../config/models';
 import type { DeviceKind, HardwareProfile, ModelProfileId } from '../types';
+
+const MIN_WEBLLM_BUFFER_BYTES = 256 * MIB;
+const MIN_WEBLLM_STORAGE_BINDING_BYTES = 128 * MIB;
+const MIN_WEBLLM_WORKGROUP_STORAGE_BYTES = 32 * 1024;
+const MIN_WEBLLM_STORAGE_BUFFERS_PER_STAGE = 10;
 
 function detectDeviceKind(): DeviceKind {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
@@ -38,16 +43,45 @@ export async function detectHardware(): Promise<HardwareProfile> {
   let hasWebGPU = false;
   let hasShaderF16 = false;
   let maxBufferSize = 0;
+  let maxStorageBufferBindingSize = 0;
+  let maxStorageBuffersPerShaderStage = 0;
+  let webgpuUnsupportedReason: string | null = null;
   let adapterVendor = '';
   let adapterLabel = 'Не определено';
 
   if (typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
     try {
-      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      let adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      // Some Android/iOS mobile WebGPU implementations return null with powerPreference set.
+      if (!adapter) {
+        adapter = await navigator.gpu.requestAdapter();
+      }
       if (adapter) {
         hasWebGPU = true;
         hasShaderF16 = adapter.features.has('shader-f16');
         maxBufferSize = adapter.limits?.maxBufferSize ?? 0;
+        maxStorageBufferBindingSize = adapter.limits?.maxStorageBufferBindingSize ?? 0;
+        maxStorageBuffersPerShaderStage = adapter.limits?.maxStorageBuffersPerShaderStage ?? 0;
+        const maxWorkgroupStorageSize = adapter.limits?.maxComputeWorkgroupStorageSize ?? 0;
+
+        if (maxBufferSize > 0 && maxBufferSize < MIN_WEBLLM_BUFFER_BYTES) {
+          webgpuUnsupportedReason = `Слишком малый maxBufferSize (${Math.round(maxBufferSize / MIB)} MiB, нужно минимум 256 MiB).`;
+        } else if (
+          maxStorageBufferBindingSize > 0 &&
+          maxStorageBufferBindingSize < MIN_WEBLLM_STORAGE_BINDING_BYTES
+        ) {
+          webgpuUnsupportedReason = `Слишком малый maxStorageBufferBindingSize (${Math.round(maxStorageBufferBindingSize / MIB)} MiB, нужно минимум 128 MiB).`;
+        } else if (
+          maxWorkgroupStorageSize > 0 &&
+          maxWorkgroupStorageSize < MIN_WEBLLM_WORKGROUP_STORAGE_BYTES
+        ) {
+          webgpuUnsupportedReason = `Слишком малый maxComputeWorkgroupStorageSize (${maxWorkgroupStorageSize} Б, нужно 32768 Б).`;
+        } else if (
+          maxStorageBuffersPerShaderStage > 0 &&
+          maxStorageBuffersPerShaderStage < MIN_WEBLLM_STORAGE_BUFFERS_PER_STAGE
+        ) {
+          webgpuUnsupportedReason = `Браузер/GPU поддерживает только ${maxStorageBuffersPerShaderStage} storage-буферов на шейдер (нужно минимум 10). Обновите браузер или ОС.`;
+        }
 
         // `adapter.info` is the modern WebGPU property; older Chromium used `requestAdapterInfo()`.
         let info: GPUAdapterInfo | undefined = adapter.info;
@@ -81,15 +115,16 @@ export async function detectHardware(): Promise<HardwareProfile> {
   const isDiscreteLikely = isLikelyDiscreteGpu(adapterVendor, adapterLabel, maxBufferSize);
   const isWeakDevice =
     !hasWebGPU ||
+    Boolean(webgpuUnsupportedReason) ||
     (deviceKind === 'mobile' && (deviceMemoryGB !== null ? deviceMemoryGB < 6 : maxBufferSize < 512 * MIB)) ||
-    (maxBufferSize > 0 && maxBufferSize < 256 * MIB);
+    (maxBufferSize > 0 && maxBufferSize < MIN_WEBLLM_BUFFER_BYTES);
 
   let recommendedProfile: ModelProfileId | null = null;
   let recommendedVariantId: string | null = null;
 
   if (hasWebGPU) {
     if (!hasShaderF16) {
-      recommendedProfile = 'standard';
+      recommendedProfile = deviceKind === 'mobile' ? 'mini' : 'standard';
     } else if (deviceKind === 'mobile') {
       recommendedProfile = 'mini';
     } else if (
@@ -101,7 +136,23 @@ export async function detectHardware(): Promise<HardwareProfile> {
     } else {
       recommendedProfile = 'standard';
     }
-    recommendedVariantId = resolveVariantForProfile(recommendedProfile, hasShaderF16).variant.id;
+
+    if (deviceKind === 'mobile') {
+      if (!hasShaderF16) {
+        recommendedVariantId = TEXT_VARIANTS.mini_05b_f32.id;
+      } else if (deviceMemoryGB === null || deviceMemoryGB < 6 || isWeakDevice) {
+        recommendedVariantId = TEXT_VARIANTS.mini_dolphin_05b_f16.id;
+      } else {
+        recommendedVariantId = TEXT_VARIANTS.mini_f16.id;
+      }
+    } else {
+      recommendedVariantId = resolveVariantForProfile(
+        recommendedProfile,
+        hasShaderF16,
+        undefined,
+        deviceKind,
+      ).variant.id;
+    }
   }
 
   let imageSupported = hasWebGPU && hasShaderF16 && !isWeakDevice;
@@ -109,6 +160,9 @@ export async function detectHardware(): Promise<HardwareProfile> {
   if (!hasWebGPU) {
     imageSupported = false;
     imageDisabledReason = 'Требуется WebGPU для локальной генерации изображений';
+  } else if (webgpuUnsupportedReason) {
+    imageSupported = false;
+    imageDisabledReason = webgpuUnsupportedReason;
   } else if (!hasShaderF16) {
     imageSupported = false;
     imageDisabledReason = 'Требуется поддержка shader-f16 в WebGPU';
@@ -121,7 +175,9 @@ export async function detectHardware(): Promise<HardwareProfile> {
   }
 
   const musicNeuralSupported =
-    hasWebGPU && (deviceKind === 'desktop' || (deviceMemoryGB !== null && deviceMemoryGB >= 6));
+    hasWebGPU &&
+    !webgpuUnsupportedReason &&
+    (deviceKind === 'desktop' || (deviceMemoryGB !== null && deviceMemoryGB >= 6));
 
   const contextBudgetTokens =
     deviceKind === 'mobile'
@@ -135,6 +191,9 @@ export async function detectHardware(): Promise<HardwareProfile> {
     hasWebGPU,
     hasShaderF16,
     maxBufferSize,
+    maxStorageBufferBindingSize,
+    maxStorageBuffersPerShaderStage,
+    webgpuUnsupportedReason,
     deviceMemoryGB,
     adapterLabel,
     adapterVendor,

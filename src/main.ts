@@ -37,10 +37,21 @@ async function bootstrap(): Promise<void> {
 
   // Ensure initial model selection respects detected hardware & shader-f16 availability
   let selectedProfile = savedSettings.selectedProfile;
-  if (!hardware.hasShaderF16 && selectedProfile !== 'standard') {
-    selectedProfile = 'standard';
+  const modelDefaults = { ...savedSettings.modelDefaults };
+  if (!hardware.hasShaderF16) {
+    if (hardware.deviceKind === 'mobile' && selectedProfile === 'pro') {
+      selectedProfile = 'mini';
+    } else if (hardware.deviceKind !== 'mobile' && selectedProfile !== 'standard') {
+      selectedProfile = 'standard';
+    }
   } else if (!profile && hardware.recommendedProfile) {
     selectedProfile = hardware.recommendedProfile;
+  }
+
+  if (!profile && hardware.deviceKind === 'mobile' && hardware.recommendedVariantId) {
+    modelDefaults.miniVariantId = hardware.recommendedVariantId;
+  } else if (hardware.deviceKind === 'mobile' && !hardware.hasShaderF16) {
+    selectedProfile = 'mini';
   }
 
   // Collapse sidebar by default on mobile/narrow viewports for spacious first impression
@@ -59,6 +70,7 @@ async function bootstrap(): Promise<void> {
   const settings = {
     ...savedSettings,
     selectedProfile,
+    modelDefaults,
     sidebarCollapsed,
     reasoningLevel,
   };

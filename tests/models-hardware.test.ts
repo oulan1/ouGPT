@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  getEffectiveContextWindow,
   getImageSpec,
   getMusicApproxBytes,
   getMusicSpec,
@@ -158,10 +159,84 @@ describe('detectHardware imageSupported gating', () => {
     expect(hw.imageDisabledReason).toBeNull();
   });
 
+  it('enables ultra-light mobile fallback without shader-f16 and caps mobile context safely', () => {
+    const mobileNoF16 = resolveVariantForProfile('mini', false, undefined, 'mobile');
+    expect(mobileNoF16.enabled).toBe(true);
+    expect(mobileNoF16.variant.id).toBe(TEXT_VARIANTS.mini_05b_f32.id);
+    expect(mobileNoF16.variant.quant).toBe('q4f32_1');
+    expect(mobileNoF16.variant.vramGB).toBeLessThan(1.2);
+
+    expect(getEffectiveContextWindow(TEXT_VARIANTS.mini_f16, 'desktop')).toBe(8192);
+    expect(getEffectiveContextWindow(TEXT_VARIANTS.mini_f16, 'mobile', false)).toBe(4096);
+    expect(getEffectiveContextWindow(TEXT_VARIANTS.mini_f16, 'mobile', true)).toBe(2048);
+    expect(TEXT_VARIANTS.mini_f16.overrides?.prefill_chunk_size).toBe(1024);
+    expect(TEXT_VARIANTS.standard_f16.overrides?.prefill_chunk_size).toBe(1024);
+  });
+
   it('disables ouGPT Image 1 when WebGPU is unavailable', async () => {
     stubDesktopEnv({ hasWebGPU: false, hasShaderF16: false });
     const hw = await detectHardware();
     expect(hw.imageSupported).toBe(false);
     expect(hw.imageDisabledReason).toContain('WebGPU');
+  });
+
+  it('recommends ultra-light 0.5B on mobile with unknown RAM and catches low storage buffer limits', async () => {
+    vi.stubGlobal('window', {
+      matchMedia: () => ({ matches: true }),
+      screen: { width: 390 },
+      innerWidth: 390,
+    });
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel) Mobile Chrome/130.0.0.0',
+      gpu: {
+        requestAdapter: async () => ({
+          features: new Set(['shader-f16']),
+          limits: {
+            maxBufferSize: 512 * 1024 * 1024,
+            maxStorageBufferBindingSize: 128 * 1024 * 1024,
+            maxStorageBuffersPerShaderStage: 8,
+            maxComputeWorkgroupStorageSize: 32768,
+          },
+          info: { vendor: 'qualcomm', architecture: 'adreno', description: 'Adreno', device: '' },
+        }),
+      },
+    });
+    const hw = await detectHardware();
+    expect(hw.deviceKind).toBe('mobile');
+    expect(hw.recommendedProfile).toBe('mini');
+    expect(hw.recommendedVariantId).toBe(TEXT_VARIANTS.mini_dolphin_05b_f16.id);
+    expect(hw.webgpuUnsupportedReason).toContain('storage-буферов');
+  });
+
+  it('falls back to requestAdapter() without options when high-performance returns null on mobile', async () => {
+    const requestAdapter = vi
+      .fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        features: new Set([]),
+        limits: {
+          maxBufferSize: 512 * 1024 * 1024,
+          maxStorageBufferBindingSize: 256 * 1024 * 1024,
+          maxStorageBuffersPerShaderStage: 10,
+          maxComputeWorkgroupStorageSize: 32768,
+        },
+        info: { vendor: 'arm', architecture: 'mali', description: 'Mali', device: '' },
+      });
+    vi.stubGlobal('window', {
+      matchMedia: () => ({ matches: true }),
+      screen: { width: 390 },
+      innerWidth: 390,
+    });
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (Linux; Android 14) Mobile Chrome/130.0.0.0',
+      gpu: { requestAdapter },
+    });
+    const hw = await detectHardware();
+    expect(requestAdapter).toHaveBeenCalledTimes(2);
+    expect(hw.hasWebGPU).toBe(true);
+    expect(hw.hasShaderF16).toBe(false);
+    expect(hw.recommendedProfile).toBe('mini');
+    expect(hw.recommendedVariantId).toBe(TEXT_VARIANTS.mini_05b_f32.id);
+    expect(hw.webgpuUnsupportedReason).toBeNull();
   });
 });

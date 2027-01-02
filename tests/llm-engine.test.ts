@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { TEXT_VARIANTS } from '../src/config/models';
-import { LocalLLMEngine } from '../src/core/llm-engine';
+import { buildWebLLMAppConfig, isGpuMemoryError, LocalLLMEngine } from '../src/core/llm-engine';
 
 function attachFakeEngine(
   llm: LocalLLMEngine,
@@ -85,5 +85,31 @@ describe('LocalLLMEngine.waitUntilIdle', () => {
     release();
     await titlePromise;
     expect(llm.isBusy()).toBe(false);
+  });
+});
+
+describe('mobile WebLLM appConfig and memory error detection', () => {
+  it('caps context_window_size and prefill_chunk_size safely on mobile', () => {
+    const deskCfg = buildWebLLMAppConfig({ deviceKind: 'desktop' });
+    const deskMini = deskCfg.model_list.find((m) => m.model_id === TEXT_VARIANTS.mini_f16.id)!;
+    expect(deskMini.overrides?.context_window_size).toBe(8192);
+    expect((deskMini.overrides as { prefill_chunk_size?: number })?.prefill_chunk_size).toBe(1024);
+
+    const mobCfg = buildWebLLMAppConfig({ deviceKind: 'mobile', compactMobileContext: false });
+    const mobMini = mobCfg.model_list.find((m) => m.model_id === TEXT_VARIANTS.mini_f16.id)!;
+    expect(mobMini.overrides?.context_window_size).toBe(4096);
+    expect((mobMini.overrides as { prefill_chunk_size?: number })?.prefill_chunk_size).toBe(1024);
+    expect(mobMini.low_resource_required).toBe(true);
+
+    const compactCfg = buildWebLLMAppConfig({ deviceKind: 'mobile', compactMobileContext: true });
+    const compactMini = compactCfg.model_list.find((m) => m.model_id === TEXT_VARIANTS.mini_f16.id)!;
+    expect(compactMini.overrides?.context_window_size).toBe(2048);
+  });
+
+  it('recognizes common mobile WebGPU OOM and device-lost errors', () => {
+    expect(isGpuMemoryError(new Error('Device lost during pipeline creation'))).toBe(true);
+    expect(isGpuMemoryError(new Error('ArrayBuffer allocation failed'))).toBe(true);
+    expect(isGpuMemoryError(new Error('Out of memory'))).toBe(true);
+    expect(isGpuMemoryError(new Error('HTTP 404 Not Found'))).toBe(false);
   });
 });
