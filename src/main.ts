@@ -43,9 +43,12 @@ async function bootstrap(): Promise<void> {
     selectedProfile = hardware.recommendedProfile;
   }
 
-  // Collapse sidebar by default on mobile viewports for spacious first impression
+  // Collapse sidebar by default on mobile/narrow viewports for spacious first impression
+  const isNarrowViewport = typeof window !== 'undefined' && window.innerWidth <= 820;
   const sidebarCollapsed =
-    !profile && hardware.deviceKind === 'mobile' ? true : savedSettings.sidebarCollapsed;
+    !profile && (hardware.deviceKind === 'mobile' || isNarrowViewport)
+      ? true
+      : savedSettings.sidebarCollapsed;
 
   // Never leave Infinity active if subscription isn't valid
   const reasoningLevel =

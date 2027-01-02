@@ -295,11 +295,12 @@ export function openSettingsModal(params: {
     setHint(
       '#set-hint-vision',
       visM.singleShardWarning
-        ? `⚠ ${visM.singleShardWarning}`
+        ? `Внимание: ${visM.singleShardWarning}`
         : `${visM.shortHint} · ${isMobile ? 'подходит для смартфона' : 'оптимизировано для ПК'}`,
     );
     setHint('#set-hint-image', `${imgM.shortHint} · кэш ${formatBytes(imgM.approxBytes)}`);
-    setHint('#set-hint-music', `${musM.shortHint} · кэш ${formatBytes(getMusicApproxBytes(musM, hasF16))}`);
+    const musicHint = hasF16 ? musM.shortHint : 'совместимый режим q4 (без shader-f16)';
+    setHint('#set-hint-music', `${musicHint} · кэш ${formatBytes(getMusicApproxBytes(musM, hasF16))}`);
   };
   updateModelHints();
   [selMini, selStd, selPro, selVision, selImage, selMusic].forEach((el) =>
